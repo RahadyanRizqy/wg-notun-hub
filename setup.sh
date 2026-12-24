@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# =============================================================================
+# wg-hub Setup Script — Userspace WireGuard L3 LAN + WebUI + Custom Port Forward
+# =============================================================================
+# Works without /dev/net/tun and without systemd (Docker, Podman, proot/Altare).
+#
+# Usage:
+#   chmod +x setup.sh
+#   ./setup.sh [OPTIONS]
+#
+# Example:
+#   ./setup.sh \
+#     --subnet 172.31.255.0/24 \
+#     --wg-port 26276 \
+#     --web-port 26280 \
+#     --web-user admin \
+#     --web-pass 'StrongPassword123!' \
+#     --public-ip 172.241.7.165 \
+#     --fwd-ports 26279,26281
+# =============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+WORK_DIR="${WORK_DIR:-/opt/vpn}"
+BIN_PATH="${BIN_PATH:-/usr/local/bin/wg-hub}"
+PREBUILT_BIN="${WG_HUB_BIN:-}"
+VPN_SUBNET="${VPN_SUBNET:-172.31.255.0/24}"
+SERVER_WG_IP="${SERVER_WG_IP:-}"
+VPN_PORT_UDP="${VPN_PORT_UDP:-26276}"
+WEBUI_PORT="${WEBUI_PORT:-8080}"
+WEBUI_USER="${WEBUI_USER:-admin}"
+WEBUI_PASS="${WEBUI_PASS:-}"
+PUBLIC_IP="${PUBLIC_IP:-${SERVER_IP:-}}"
+FORWARD_PORTS="${FORWARD_PORTS:-}"
+SKIP_BUILD="${SKIP_BUILD:-0}"
+DO_UNINSTALL="${DO_UNINSTALL:-0}"
+KEEP_DATA="${KEEP_DATA:-0}"
+GO_VERSION="${GO_VERSION:-1.25.6}"
+
+log()      { printf '[wg-hub setup] %s\n' "$*"; }
+log_warn() { printf '[wg-hub setup] WARNING: %s\n' "$*" >&2; }
+log_err()  { printf '[wg-hub setup] ERROR: %s\n' "$*" >&2; }
+
+usage() {
+  cat <<'EOF'
+Usage: ./setup.sh [OPTIONS]
+
+Options:
+  --subnet <CIDR>        WireGuard IPv4 subnet (default: 172.31.255.0/24)
+  --server-ip <IP>       Server IP inside subnet (default: first usable host)
+  --wg-port <PORT>       WireGuard UDP listen port (default: 26276)
+  --web-port <PORT>      WebUI HTTP TCP port, 0 to disable (default: 8080)
+  --web-user <USER>      WebUI Basic Auth username (default: admin)
+  --web-pass <PASS>      WebUI Basic Auth password (default: auto-generated)
+  --public-ip <IP>       Public IP/hostname for client configs (default: auto-detect)
+  --fwd-ports <PORTS>    Preset provider ports for forwarding, e.g. 26279,26280
+  --work-dir <DIR>       Data/config directory (default: /opt/vpn)
+  --binary <PATH>        Install from prebuilt wg-hub binary instead of compiling
+  --skip-build           Reuse existing /usr/local/bin/wg-hub binary
+  --uninstall            Stop wg-hub and cleanly remove binary & WORK_DIR (/opt/vpn)
+  --keep-data            With --uninstall: keep state.json, config.json, keys & *.conf
+  -h, --help             Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --subnet)     VPN_SUBNET="$2"; shift 2 ;;
+    --server-ip)  SERVER_WG_IP="$2"; shift 2 ;;
+    --wg-port)    VPN_PORT_UDP="$2"; shift 2 ;;
+    --web-port)   WEBUI_PORT="$2"; shift 2 ;;
+    --web-user)   WEBUI_USER="$2"; shift 2 ;;
+    --web-pass)   WEBUI_PASS="$2"; shift 2 ;;
+    --public-ip)  PUBLIC_IP="$2"; shift 2 ;;
+    --fwd-ports)  FORWARD_PORTS="$2"; shift 2 ;;
+    --work-dir)   WORK_DIR="$2"; shift 2 ;;
+    --binary)     PREBUILT_BIN="$2"; shift 2 ;;
+    --skip-build) SKIP_BUILD=1; shift ;;
+    --uninstall)  DO_UNINSTALL=1; shift ;;
+    --keep-data)  KEEP_DATA=1; shift ;;
+    -h|--help)    usage; exit 0 ;;
+    *)            log_err "Unknown option: $1"; usage >&2; exit 1 ;;
+  esac
+done
+
+detect_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64)  echo "amd64" ;;
+    aarch64|arm64) echo "arm64" ;;
+    *) log_err "Unsupported architecture: $(uname -m)"; exit 1 ;;
+  esac
+}
+
+detect_public_ip() {
+  if [[ -n "$PUBLIC_IP" ]]; then
+    return 0
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    PUBLIC_IP="$(curl -fsS -4 --max-time 5 https://ifconfig.me 2>/dev/null || curl -fsS -4 --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+  elif command -v wget >/dev/null 2>&1; then
+    PUBLIC_IP="$(wget -qO- -T 5 https://ifconfig.me 2>/dev/null || true)"
+  fi
+  PUBLIC_IP="$(printf '%s' "$PUBLIC_IP" | tr -d '[:space:]')"
+}
+
+generate_password() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 16
+  elif [[ -r /dev/urandom ]]; then
+    tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 16
+  else
+    date +%s%N | sha256sum | head -c 16
+  fi
+}
+
+install_or_build_binary() {
+  local arch
+  arch="$(detect_arch)"
+
+  if [[ "$SKIP_BUILD" == "1" && -x "$BIN_PATH" ]]; then
+    log "Menggunakan binary existing: ${BIN_PATH}"
+    return 0
+  fi
+
+  if [[ -n "$PREBUILT_BIN" ]]; then
+    [[ -f "$PREBUILT_BIN" ]] || { log_err "Binary tidak ditemukan: $PREBUILT_BIN"; exit 1; }
+    install -m 0755 "$PREBUILT_BIN" "$BIN_PATH"
+    log "Binary terpasang dari ${PREBUILT_BIN} -> ${BIN_PATH}"
+    return 0
+  fi
+
+  if [[ -f "${SCRIPT_DIR}/wg-hub-linux-${arch}" ]]; then
+    install -m 0755 "${SCRIPT_DIR}/wg-hub-linux-${arch}" "$BIN_PATH"
+    log "Binary prebuilt terpasang dari ${SCRIPT_DIR}/wg-hub-linux-${arch} -> ${BIN_PATH}"
+    return 0
+  fi
+
+  [[ -f "${SCRIPT_DIR}/main.go" && -f "${SCRIPT_DIR}/go.mod" ]] || {
+    log_err "Source Go (main.go & go.mod) tidak ditemukan di ${SCRIPT_DIR}, dan tidak ada --binary prebuilt."
+    exit 1
+  }
+
+  local go_bin="" tmp_go=""
+  if command -v go >/dev/null 2>&1; then
+    go_bin="$(command -v go)"
+  else
+    log "Go compiler tidak ditemukan; mengunduh sementara Go ${GO_VERSION} (linux/${arch})..."
+    tmp_go="$(mktemp -d /tmp/go-toolchain.XXXXXX)"
+    local tarball="go${GO_VERSION}.linux-${arch}.tar.gz"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL "https://go.dev/dl/${tarball}" -o "${tmp_go}/${tarball}"
+    elif command -v wget >/dev/null 2>&1; then
+      wget -qO "${tmp_go}/${tarball}" "https://go.dev/dl/${tarball}"
+    else
+      log_err "Butuh curl atau wget untuk mengunduh Go toolchain."
+      rm -rf "$tmp_go"
+      exit 1
+    fi
+    tar -xzf "${tmp_go}/${tarball}" -C "$tmp_go"
+    go_bin="${tmp_go}/go/bin/go"
+  fi
+
+  log "Mengompilasi wg-hub (static linux/${arch}) menggunakan $($go_bin version)..."
+  (
+    cd "$SCRIPT_DIR"
+    CGO_ENABLED=0 GOOS=linux GOARCH="$arch" "$go_bin" build -trimpath -ldflags="-s -w" -o "${BIN_PATH}.new" .
+  )
+  mv -f "${BIN_PATH}.new" "$BIN_PATH"
+  chmod 0755 "$BIN_PATH"
+
+  if [[ -n "$tmp_go" ]]; then
+    rm -rf "$tmp_go"
+    log "Membersihkan Go toolchain sementara."
+  fi
+  log "Binary wg-hub berhasil dibangun di ${BIN_PATH}"
+}
+
+uninstall_wg_hub() {
+  local work_clean
+  work_clean="${WORK_DIR%/}"
+  case "$work_clean" in
+    ""|"/"|"/root"|"/home"|"/etc"|"/usr"|"/var"|"/opt"|"/tmp")
+      log_err "WORK_DIR tidak aman untuk dihapus: '${WORK_DIR}'"
+      exit 1
+      ;;
+  esac
+
+  log "Menghentikan proses wg-hub..."
+  if pgrep -x wg-hub >/dev/null 2>&1; then
+    pkill -x wg-hub 2>/dev/null || true
+    sleep 1
+    if pgrep -x wg-hub >/dev/null 2>&1; then
+      pkill -9 -x wg-hub 2>/dev/null || true
+      sleep 1
+    fi
+  fi
+
+  log "Menghapus binary ${BIN_PATH}..."
+  rm -f "$BIN_PATH" "${BIN_PATH}.new" /root/forward-to-8291.sh
+
+  if [[ "$KEEP_DATA" == "1" ]]; then
+    log "Menghapus file runtime wg-hub di ${work_clean} (data config & keys dipertahankan)..."
+    rm -rf "${work_clean}/wg-hub-src"
+    rm -f "${work_clean}/wg-hub.env" \
+          "${work_clean}/wg-hub.log" \
+          "${work_clean}/wg-lan.sock" \
+          "${work_clean}/wg-fwd.sock" \
+          "${work_clean}/start.sh" \
+          "${work_clean}/stop.sh" \
+          "${work_clean}/restart.sh" \
+          "${work_clean}/status.sh" \
+          "${work_clean}/forward-to-8291.sh"
+  else
+    log "Menghapus bersih direktori ${work_clean}..."
+    rm -rf "$work_clean"
+  fi
+
+  echo ""
+  echo "================================================================="
+  if [[ "$KEEP_DATA" == "1" ]]; then
+    echo " wg-hub UNINSTALL SELESAI (config & keys di ${work_clean} disimpan)"
+  else
+    echo " wg-hub UNINSTALL BERSIH SELESAI"
+  fi
+  echo "================================================================="
+  if pgrep -af wg-hub >/dev/null 2>&1; then
+    log_warn "Masih ada proses wg-hub yang berjalan!"
+  else
+    echo " Proses wg-hub : tidak ada (bersih)"
+  fi
+  echo " Binary        : ${BIN_PATH} (dihapus)"
+  if [[ "$KEEP_DATA" != "1" ]]; then
+    echo " Direktori     : ${work_clean} (dihapus)"
+  fi
+  echo "================================================================="
+}
+
+main() {
+  if [[ "$DO_UNINSTALL" == "1" ]]; then
+    uninstall_wg_hub
+    return 0
+  fi
+
+  if [[ "$(id -u)" -ne 0 ]]; then
+    log_warn "Tidak dijalankan sebagai root; pastikan punya akses tulis ke ${BIN_PATH} dan ${WORK_DIR}."
+  fi
+
+  mkdir -p "$WORK_DIR"
+  chmod 700 "$WORK_DIR"
+
+  # Preserve existing WebUI credentials if re-running setup.sh without explicit --web-pass.
+  if [[ -f "${WORK_DIR}/wg-hub.env" ]]; then
+    # shellcheck disable=SC1091
+    source "${WORK_DIR}/wg-hub.env" || true
+  fi
+
+  detect_public_ip
+  if [[ -z "$WEBUI_PASS" && "$WEBUI_PORT" != "0" ]]; then
+    WEBUI_PASS="$(generate_password)"
+  fi
+
+  install_or_build_binary
+
+  # Sync source copy to ${WORK_DIR}/wg-hub-src if present next to setup.sh.
+  if [[ -f "${SCRIPT_DIR}/main.go" ]]; then
+    mkdir -p "${WORK_DIR}/wg-hub-src/web"
+    cp -f "${SCRIPT_DIR}"/*.go "${SCRIPT_DIR}/go.mod" "${SCRIPT_DIR}/go.sum" "${WORK_DIR}/wg-hub-src/" 2>/dev/null || true
+    cp -f "${SCRIPT_DIR}/web/index.html" "${WORK_DIR}/wg-hub-src/web/" 2>/dev/null || true
+  fi
+
+  local web_addr=""
+  if [[ "$WEBUI_PORT" != "0" && -n "$WEBUI_PORT" ]]; then
+    web_addr="0.0.0.0:${WEBUI_PORT}"
+  fi
+
+  # Initialize or migrate state.json + config.json
+  local init_args=(
+    -init
+    -state "${WORK_DIR}/state.json"
+    -c "${WORK_DIR}/config.json"
+    -subnet "$VPN_SUBNET"
+    -port "$VPN_PORT_UDP"
+  )
+  [[ -n "$SERVER_WG_IP" ]]  && init_args+=(-server-ip "$SERVER_WG_IP")
+  [[ -n "$PUBLIC_IP" ]]     && init_args+=(-public-ip "$PUBLIC_IP")
+  [[ -n "$FORWARD_PORTS" ]] && init_args+=(-fwd-ports "$FORWARD_PORTS")
+
+  log "Inisialisasi / validasi state WireGuard..."
+  "$BIN_PATH" "${init_args[@]}"
+
+  # Save runtime environment file (0600)
+  cat > "${WORK_DIR}/wg-hub.env" <<EOF
+WORK_DIR=${WORK_DIR}
+BIN_PATH=${BIN_PATH}
+VPN_SUBNET=${VPN_SUBNET}
+VPN_PORT_UDP=${VPN_PORT_UDP}
+WEBUI_PORT=${WEBUI_PORT}
+WEBUI_ADDR=${web_addr}
+WEBUI_USER=${WEBUI_USER}
+WEBUI_PASS=${WEBUI_PASS}
+PUBLIC_IP=${PUBLIC_IP}
+FORWARD_PORTS=${FORWARD_PORTS}
+EOF
+  chmod 0600 "${WORK_DIR}/wg-hub.env"
+
+  # Write helper scripts
+  cat > "${WORK_DIR}/start.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${WORK_DIR}/wg-hub.env"
+if pgrep -x wg-hub >/dev/null 2>&1; then
+  echo "wg-hub sudah berjalan (PID: \$(pgrep -x wg-hub))"
+  exit 0
+fi
+pkill -f "sing-box run -c ${WORK_DIR}/config.json" 2>/dev/null || true
+export WG_HUB_WEB_USER="\${WEBUI_USER}"
+export WG_HUB_WEB_PASS="\${WEBUI_PASS}"
+setsid nohup "\${BIN_PATH}" \\
+  -state "${WORK_DIR}/state.json" \\
+  -c "${WORK_DIR}/config.json" \\
+  -uapi "${WORK_DIR}/wg-lan.sock" \\
+  -fwd-sock "${WORK_DIR}/wg-fwd.sock" \\
+  -web "\${WEBUI_ADDR}" \\
+  > "${WORK_DIR}/wg-hub.log" 2>&1 < /dev/null &
+sleep 1
+pgrep -af wg-hub
+EOF
+  chmod 0755 "${WORK_DIR}/start.sh"
+
+  cat > "${WORK_DIR}/stop.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+pkill -x wg-hub 2>/dev/null || true
+sleep 1
+echo "wg-hub dihentikan."
+EOF
+  chmod 0755 "${WORK_DIR}/stop.sh"
+
+  cat > "${WORK_DIR}/restart.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+"${WORK_DIR}/stop.sh"
+"${WORK_DIR}/start.sh"
+EOF
+  chmod 0755 "${WORK_DIR}/restart.sh"
+
+  cat > "${WORK_DIR}/status.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+"${BIN_PATH}" -status -uapi "${WORK_DIR}/wg-lan.sock"
+echo ""
+echo "Active TCP forwards:"
+"${BIN_PATH}" -fwd-sock "${WORK_DIR}/wg-fwd.sock" -fwd-list || true
+EOF
+  chmod 0755 "${WORK_DIR}/status.sh"
+
+  # Restart cleanly with new binary & settings
+  log "Menjalankan wg-hub..."
+  "${WORK_DIR}/stop.sh" >/dev/null 2>&1 || true
+  "${WORK_DIR}/start.sh"
+
+  sleep 1
+  echo ""
+  echo "================================================================="
+  echo " wg-hub SIAP DIGUNAKAN"
+  echo "================================================================="
+  echo " Subnet VPN     : ${VPN_SUBNET}"
+  echo " WireGuard UDP  : ${PUBLIC_IP:-<SERVER_IP>}:${VPN_PORT_UDP}"
+  if [[ -n "$web_addr" ]]; then
+    echo " WebUI URL      : http://${PUBLIC_IP:-<SERVER_IP>}:${WEBUI_PORT}"
+    echo " WebUI User     : ${WEBUI_USER}"
+    echo " WebUI Password : ${WEBUI_PASS}"
+  else
+    echo " WebUI          : disabled (--web-port 0)"
+  fi
+  echo " Peer-to-Peer   : True L3 Hairpin (ping/TCP/UDP antar klien aktif)"
+  echo " Helper Scripts : ${WORK_DIR}/{start,stop,restart,status}.sh"
+  echo " Log            : ${WORK_DIR}/wg-hub.log"
+  echo "================================================================="
+
+  if command -v ss >/dev/null 2>&1; then
+    echo ""
+    echo "Listening sockets:"
+    ss -tulnp 2>/dev/null | grep -E "(:${VPN_PORT_UDP}\b|:${WEBUI_PORT}\b)" || true
+  fi
+}
+
+main "$@"

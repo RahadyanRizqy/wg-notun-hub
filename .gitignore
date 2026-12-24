@@ -1,0 +1,12 @@
+# Compiled binaries
+/wg-hub
+/wg-hub.exe
+/wg-hub-linux-*
+
+# Runtime state, secrets & logs
+*.env
+*.conf
+*.sock
+*.log
+state.json
+config.json
