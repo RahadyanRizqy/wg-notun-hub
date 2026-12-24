@@ -120,25 +120,25 @@ install_or_build_binary() {
   arch="$(detect_arch)"
 
   if [[ "$SKIP_BUILD" == "1" && -x "$BIN_PATH" ]]; then
-    log "Menggunakan binary existing: ${BIN_PATH}"
+    log "Reusing existing binary: ${BIN_PATH}"
     return 0
   fi
 
   if [[ -n "$PREBUILT_BIN" ]]; then
-    [[ -f "$PREBUILT_BIN" ]] || { log_err "Binary tidak ditemukan: $PREBUILT_BIN"; exit 1; }
+    [[ -f "$PREBUILT_BIN" ]] || { log_err "Binary not found: $PREBUILT_BIN"; exit 1; }
     install -m 0755 "$PREBUILT_BIN" "$BIN_PATH"
-    log "Binary terpasang dari ${PREBUILT_BIN} -> ${BIN_PATH}"
+    log "Installed binary from ${PREBUILT_BIN} -> ${BIN_PATH}"
     return 0
   fi
 
   if [[ -f "${SCRIPT_DIR}/wg-hub-linux-${arch}" ]]; then
     install -m 0755 "${SCRIPT_DIR}/wg-hub-linux-${arch}" "$BIN_PATH"
-    log "Binary prebuilt terpasang dari ${SCRIPT_DIR}/wg-hub-linux-${arch} -> ${BIN_PATH}"
+    log "Installed prebuilt binary from ${SCRIPT_DIR}/wg-hub-linux-${arch} -> ${BIN_PATH}"
     return 0
   fi
 
   [[ -f "${SCRIPT_DIR}/main.go" && -f "${SCRIPT_DIR}/go.mod" ]] || {
-    log_err "Source Go (main.go & go.mod) tidak ditemukan di ${SCRIPT_DIR}, dan tidak ada --binary prebuilt."
+    log_err "Go source (main.go & go.mod) not found in ${SCRIPT_DIR}, and no --binary was provided."
     exit 1
   }
 
@@ -146,7 +146,7 @@ install_or_build_binary() {
   if command -v go >/dev/null 2>&1; then
     go_bin="$(command -v go)"
   else
-    log "Go compiler tidak ditemukan; mengunduh sementara Go ${GO_VERSION} (linux/${arch})..."
+    log "Go compiler not found; downloading temporary Go ${GO_VERSION} (linux/${arch})..."
     tmp_go="$(mktemp -d /tmp/go-toolchain.XXXXXX)"
     local tarball="go${GO_VERSION}.linux-${arch}.tar.gz"
     if command -v curl >/dev/null 2>&1; then
@@ -154,7 +154,7 @@ install_or_build_binary() {
     elif command -v wget >/dev/null 2>&1; then
       wget -qO "${tmp_go}/${tarball}" "https://go.dev/dl/${tarball}"
     else
-      log_err "Butuh curl atau wget untuk mengunduh Go toolchain."
+      log_err "curl or wget is required to download the Go toolchain."
       rm -rf "$tmp_go"
       exit 1
     fi
@@ -162,7 +162,7 @@ install_or_build_binary() {
     go_bin="${tmp_go}/go/bin/go"
   fi
 
-  log "Mengompilasi wg-hub (static linux/${arch}) menggunakan $($go_bin version)..."
+  log "Compiling wg-hub (static linux/${arch}) with $($go_bin version)..."
   (
     cd "$SCRIPT_DIR"
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" "$go_bin" build -trimpath -ldflags="-s -w" -o "${BIN_PATH}.new" .
@@ -172,9 +172,9 @@ install_or_build_binary() {
 
   if [[ -n "$tmp_go" ]]; then
     rm -rf "$tmp_go"
-    log "Membersihkan Go toolchain sementara."
+    log "Cleaned up temporary Go toolchain."
   fi
-  log "Binary wg-hub berhasil dibangun di ${BIN_PATH}"
+  log "Built wg-hub binary at ${BIN_PATH}"
 }
 
 uninstall_wg_hub() {
@@ -182,12 +182,12 @@ uninstall_wg_hub() {
   work_clean="${WORK_DIR%/}"
   case "$work_clean" in
     ""|"/"|"/root"|"/home"|"/etc"|"/usr"|"/var"|"/opt"|"/tmp")
-      log_err "WORK_DIR tidak aman untuk dihapus: '${WORK_DIR}'"
+      log_err "Refusing to remove unsafe WORK_DIR: '${WORK_DIR}'"
       exit 1
       ;;
   esac
 
-  log "Menghentikan proses wg-hub..."
+  log "Stopping wg-hub..."
   if pgrep -x wg-hub >/dev/null 2>&1; then
     pkill -x wg-hub 2>/dev/null || true
     sleep 1
@@ -197,11 +197,11 @@ uninstall_wg_hub() {
     fi
   fi
 
-  log "Menghapus binary ${BIN_PATH}..."
+  log "Removing binary ${BIN_PATH}..."
   rm -f "$BIN_PATH" "${BIN_PATH}.new" /root/forward-to-8291.sh
 
   if [[ "$KEEP_DATA" == "1" ]]; then
-    log "Menghapus file runtime wg-hub di ${work_clean} (data config & keys dipertahankan)..."
+    log "Removing wg-hub runtime files in ${work_clean} (keeping configs & keys)..."
     rm -rf "${work_clean}/wg-hub-src"
     rm -f "${work_clean}/wg-hub.env" \
           "${work_clean}/wg-hub.log" \
@@ -213,26 +213,26 @@ uninstall_wg_hub() {
           "${work_clean}/status.sh" \
           "${work_clean}/forward-to-8291.sh"
   else
-    log "Menghapus bersih direktori ${work_clean}..."
+    log "Removing ${work_clean} cleanly..."
     rm -rf "$work_clean"
   fi
 
   echo ""
   echo "================================================================="
   if [[ "$KEEP_DATA" == "1" ]]; then
-    echo " wg-hub UNINSTALL SELESAI (config & keys di ${work_clean} disimpan)"
+    echo " wg-hub UNINSTALL COMPLETE (configs & keys kept in ${work_clean})"
   else
-    echo " wg-hub UNINSTALL BERSIH SELESAI"
+    echo " wg-hub CLEAN UNINSTALL COMPLETE"
   fi
   echo "================================================================="
   if pgrep -af wg-hub >/dev/null 2>&1; then
-    log_warn "Masih ada proses wg-hub yang berjalan!"
+    log_warn "wg-hub process is still running!"
   else
-    echo " Proses wg-hub : tidak ada (bersih)"
+    echo " Process   : none (clean)"
   fi
-  echo " Binary        : ${BIN_PATH} (dihapus)"
+  echo " Binary    : ${BIN_PATH} (removed)"
   if [[ "$KEEP_DATA" != "1" ]]; then
-    echo " Direktori     : ${work_clean} (dihapus)"
+    echo " Directory : ${work_clean} (removed)"
   fi
   echo "================================================================="
 }
@@ -244,7 +244,7 @@ main() {
   fi
 
   if [[ "$(id -u)" -ne 0 ]]; then
-    log_warn "Tidak dijalankan sebagai root; pastikan punya akses tulis ke ${BIN_PATH} dan ${WORK_DIR}."
+    log_warn "Not running as root; ensure write permissions for ${BIN_PATH} and ${WORK_DIR}."
   fi
 
   mkdir -p "$WORK_DIR"
@@ -287,7 +287,7 @@ main() {
   [[ -n "$PUBLIC_IP" ]]     && init_args+=(-public-ip "$PUBLIC_IP")
   [[ -n "$FORWARD_PORTS" ]] && init_args+=(-fwd-ports "$FORWARD_PORTS")
 
-  log "Inisialisasi / validasi state WireGuard..."
+  log "Initializing / validating WireGuard state..."
   "$BIN_PATH" "${init_args[@]}"
 
   # Save runtime environment file (0600)
@@ -311,7 +311,7 @@ EOF
 set -euo pipefail
 source "${WORK_DIR}/wg-hub.env"
 if pgrep -x wg-hub >/dev/null 2>&1; then
-  echo "wg-hub sudah berjalan (PID: \$(pgrep -x wg-hub))"
+  echo "wg-hub is already running (PID: \$(pgrep -x wg-hub))"
   exit 0
 fi
 pkill -f "sing-box run -c ${WORK_DIR}/config.json" 2>/dev/null || true
@@ -334,7 +334,7 @@ EOF
 set -euo pipefail
 pkill -x wg-hub 2>/dev/null || true
 sleep 1
-echo "wg-hub dihentikan."
+echo "wg-hub stopped."
 EOF
   chmod 0755 "${WORK_DIR}/stop.sh"
 
@@ -357,16 +357,16 @@ EOF
   chmod 0755 "${WORK_DIR}/status.sh"
 
   # Restart cleanly with new binary & settings
-  log "Menjalankan wg-hub..."
+  log "Starting wg-hub..."
   "${WORK_DIR}/stop.sh" >/dev/null 2>&1 || true
   "${WORK_DIR}/start.sh"
 
   sleep 1
   echo ""
   echo "================================================================="
-  echo " wg-hub SIAP DIGUNAKAN"
+  echo " wg-hub IS READY"
   echo "================================================================="
-  echo " Subnet VPN     : ${VPN_SUBNET}"
+  echo " VPN Subnet     : ${VPN_SUBNET}"
   echo " WireGuard UDP  : ${PUBLIC_IP:-<SERVER_IP>}:${VPN_PORT_UDP}"
   if [[ -n "$web_addr" ]]; then
     echo " WebUI URL      : http://${PUBLIC_IP:-<SERVER_IP>}:${WEBUI_PORT}"
@@ -375,7 +375,7 @@ EOF
   else
     echo " WebUI          : disabled (--web-port 0)"
   fi
-  echo " Peer-to-Peer   : True L3 Hairpin (ping/TCP/UDP antar klien aktif)"
+  echo " Peer-to-Peer   : True L3 Hairpin (client-to-client ping/TCP/UDP enabled)"
   echo " Helper Scripts : ${WORK_DIR}/{start,stop,restart,status}.sh"
   echo " Log            : ${WORK_DIR}/wg-hub.log"
   echo "================================================================="

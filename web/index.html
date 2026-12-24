@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -295,6 +295,7 @@
       overflow-x: auto;
       white-space: pre-wrap;
       margin: 10px 0;
+      user-select: all;
     }
     .hidden { display: none !important; }
     .empty { color: var(--muted); text-align: center; padding: 18px 8px; font-size: 0.86rem; }
@@ -308,29 +309,29 @@
           wg-hub
           <span class="pill">L3 Userspace • Client-to-Client Ping Active</span>
         </h1>
-        <div class="sub">WireGuard Split-Tunnel LAN tanpa /dev/net/tun + Dynamic TCP Port Forwarding</div>
+        <div class="sub">WireGuard Split-Tunnel LAN without /dev/net/tun + Dynamic TCP Port Forwarding</div>
       </div>
       <div class="actions">
-        <button class="btn btn-ghost btn-sm" onclick="toggleSettings()">Pengaturan</button>
+        <button class="btn btn-ghost btn-sm" onclick="toggleSettings()">Settings</button>
         <button class="btn btn-ghost btn-sm" onclick="loadOverview()">Refresh</button>
       </div>
     </header>
 
     <div id="settings-card" class="card hidden">
       <div class="card-head">
-        <h2>Pengaturan Server &amp; Port Forward Provider</h2>
+        <h2>Server &amp; Provider Forward Ports Settings</h2>
       </div>
       <div class="form-row">
         <div>
-          <label>Public Endpoint (IP/Domain:Port UDP WireGuard)</label>
+          <label>Public Endpoint (IP/Domain:WireGuard UDP Port)</label>
           <input id="set-endpoint" placeholder="172.241.7.165:26276" />
         </div>
         <div>
-          <label>Daftar Port Provider (opsional, pisah koma atau rentang)</label>
+          <label>Provider Forward Ports (optional, comma-separated or range)</label>
           <input id="set-fwd-ports" placeholder="26279, 26280, 26281" />
         </div>
         <div>
-          <button class="btn" onclick="saveSettings()">Simpan Pengaturan</button>
+          <button class="btn" onclick="saveSettings()">Save Settings</button>
         </div>
       </div>
     </div>
@@ -347,56 +348,56 @@
         <div class="sub" id="st-listen">Listen UDP: -</div>
       </div>
       <div class="stat">
-        <div class="stat-label">Kapasitas IP Subnet</div>
+        <div class="stat-label">Subnet IP Pool</div>
         <div class="stat-val" id="st-capacity">-</div>
         <div class="bar"><span id="st-bar" style="width:0%"></span></div>
       </div>
       <div class="stat">
-        <div class="stat-label">Port Forward Aktif</div>
+        <div class="stat-label">Active Port Forwards</div>
         <div class="stat-val" id="st-fwds">0</div>
-        <div class="sub">Tanpa restart WireGuard</div>
+        <div class="sub">Toggled live without restarting WireGuard</div>
       </div>
     </div>
 
     <!-- Create Client Configs -->
     <div class="card">
       <div class="card-head">
-        <h2>Buat Config WireGuard Baru</h2>
+        <h2>Create WireGuard Client Config</h2>
         <div class="tabs">
-          <button id="tab-single" class="tab-btn active" onclick="setCreateMode('single')">1 Klien</button>
-          <button id="tab-batch" class="tab-btn" onclick="setCreateMode('batch')">Batch (Banyak IP)</button>
+          <button id="tab-single" class="tab-btn active" onclick="setCreateMode('single')">Single Client</button>
+          <button id="tab-batch" class="tab-btn" onclick="setCreateMode('batch')">Batch (Multiple IPs)</button>
         </div>
       </div>
 
       <div id="form-single" class="form-row">
         <div>
-          <label>Nama Klien</label>
-          <input id="c-name" placeholder="mikrotik-cabang-1 / laptop" />
+          <label>Client Name</label>
+          <input id="c-name" placeholder="mikrotik-branch-1 / laptop" />
         </div>
         <div>
-          <label>IP Address (dari subnet tersedia)</label>
+          <label>IP Address (from available subnet pool)</label>
           <select id="c-ip"></select>
         </div>
         <div>
-          <label>Keepalive (detik)</label>
+          <label>Keepalive (seconds)</label>
           <input id="c-keepalive" type="number" value="25" min="5" max="120" />
         </div>
         <div>
-          <button class="btn" onclick="createSingle()">+ Buat Config</button>
+          <button class="btn" onclick="createSingle()">+ Create Config</button>
         </div>
       </div>
 
       <div id="form-batch" class="form-row hidden">
         <div>
-          <label>Prefix Nama</label>
+          <label>Name Prefix</label>
           <input id="b-prefix" value="client" placeholder="client" />
         </div>
         <div>
-          <label>Jumlah Config (<span id="b-max-hint">maks 0</span>)</label>
+          <label>Number of Configs (<span id="b-max-hint">max 0</span>)</label>
           <input id="b-count" type="number" value="3" min="1" />
         </div>
         <div>
-          <label>Keepalive (detik)</label>
+          <label>Keepalive (seconds)</label>
           <input id="b-keepalive" type="number" value="25" min="5" max="120" />
         </div>
         <div>
@@ -408,18 +409,18 @@
     <!-- Clients List -->
     <div class="card">
       <div class="card-head">
-        <h2>Daftar Klien VPN (<span id="clients-count">0</span>)</h2>
-        <span class="sub">Antar klien otomatis dapat saling ping &amp; akses L3 tanpa SNAT</span>
+        <h2>VPN Clients (<span id="clients-count">0</span>)</h2>
+        <span class="sub">Clients can automatically ping &amp; reach each other at Layer 3 (no SNAT)</span>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Klien</th>
-              <th>IP VPN</th>
+              <th>Client</th>
+              <th>VPN IP</th>
               <th>Status / Handshake</th>
               <th>Transfer</th>
-              <th>Aksi</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody id="clients-tbody"></tbody>
@@ -430,35 +431,35 @@
     <!-- Port Forwarding -->
     <div class="card" id="forwards-card">
       <div class="card-head">
-        <h2>Port Forward per Klien (TCP Custom Port)</h2>
-        <span class="sub">Akses layanan klien (mis. MikroTik 8291 / SSH 22) via port publik tanpa VPN</span>
+        <h2>Per-Client Port Forwarding (Custom TCP Port)</h2>
+        <span class="sub">Expose client services (e.g. MikroTik 8291 / SSH 22) via a public port without VPN</span>
       </div>
 
       <div class="form-row">
         <div>
-          <label>Klien VPN Tujuan</label>
+          <label>Target VPN Client</label>
           <select id="f-client"></select>
         </div>
         <div>
-          <label>Port Publik (Custom / Provider)</label>
+          <label>Public Port (Custom / Provider)</label>
           <input id="f-listen" type="number" min="1" max="65535" placeholder="26279" />
         </div>
         <div>
-          <label>Port Target di Klien</label>
+          <label>Client Target Port</label>
           <input id="f-target" type="number" min="1" max="65535" placeholder="8291" />
         </div>
         <div>
-          <label>Label (opsional)</label>
+          <label>Label (optional)</label>
           <input id="f-label" placeholder="MikroTik Winbox" />
         </div>
         <div>
-          <button class="btn" onclick="addForward()">+ Aktifkan Forward</button>
+          <button class="btn" onclick="addForward()">+ Enable Forward</button>
         </div>
       </div>
 
       <div id="preset-ports-wrap" class="chips hidden"></div>
       <div class="chips">
-        <span class="sub" style="align-self:center;margin-right:4px;">Preset target:</span>
+        <span class="sub" style="align-self:center;margin-right:4px;">Target presets:</span>
         <button class="chip" type="button" onclick="pickTarget(8291, 'MikroTik Winbox')">8291 Winbox</button>
         <button class="chip" type="button" onclick="pickTarget(22, 'SSH')">22 SSH</button>
         <button class="chip" type="button" onclick="pickTarget(80, 'HTTP')">80 HTTP</button>
@@ -471,10 +472,10 @@
           <thead>
             <tr>
               <th>Label</th>
-              <th>Alamat Publik</th>
-              <th>Target Klien</th>
+              <th>Public Address</th>
+              <th>Target Client</th>
               <th>Status</th>
-              <th>Aksi</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody id="forwards-tbody"></tbody>
@@ -488,7 +489,7 @@
     <div class="modal">
       <div class="card-head">
         <h2 id="modal-title">Client Config</h2>
-        <button class="btn btn-ghost btn-sm" onclick="closeModal()">Tutup</button>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal()">Close</button>
       </div>
       <pre id="modal-conf"></pre>
       <div class="actions">
@@ -562,16 +563,59 @@
       document.getElementById('f-listen').focus();
     }
 
+    function fallbackCopyText(txt) {
+      const ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus({ preventScroll: true });
+      ta.select();
+      ta.setSelectionRange(0, txt.length);
+      let ok = false;
+      try {
+        ok = document.execCommand('copy');
+      } catch {
+        ok = false;
+      }
+      document.body.removeChild(ta);
+      return ok;
+    }
+
+    async function copyText(txt) {
+      if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(txt);
+          toast('Copied to clipboard');
+          return;
+        } catch {
+          // Fall through to legacy execCommand fallback below.
+        }
+      }
+      if (fallbackCopyText(txt)) {
+        toast('Copied to clipboard');
+      } else {
+        toast('Automatic copy is blocked by the browser; please copy manually.', true);
+      }
+    }
+
+    function copyModalConf() {
+      copyText(document.getElementById('modal-conf').textContent);
+    }
+
     function render() {
       if (!STATE) return;
       const { server, subnet, clients, forwards } = STATE;
 
       document.getElementById('st-subnet').textContent = subnet.subnet;
       document.getElementById('st-server-ip').textContent = 'Server IP: ' + subnet.server_ip;
-      document.getElementById('st-endpoint').textContent = server.public_endpoint || '(belum diset)';
+      document.getElementById('st-endpoint').textContent = server.public_endpoint || '(not set)';
       document.getElementById('st-listen').textContent = 'Listen UDP: :' + server.listen_port + ' • MTU ' + server.mtu;
       document.getElementById('st-capacity').textContent =
-        `${subnet.used_count} / ${subnet.total_usable} (${subnet.available_count} tersedia)`;
+        `${subnet.used_count} / ${subnet.total_usable} (${subnet.available_count} available)`;
       const pct = subnet.total_usable > 0 ? Math.min(100, Math.round((subnet.used_count / subnet.total_usable) * 100)) : 0;
       document.getElementById('st-bar').style.width = pct + '%';
 
@@ -584,11 +628,11 @@
       // Available IP select
       const ipSel = document.getElementById('c-ip');
       const prevIP = ipSel.value;
-      ipSel.innerHTML = `<option value="">Auto (${subnet.available_ips_sample[0] || 'penuh'})</option>` +
+      ipSel.innerHTML = `<option value="">Auto (${subnet.available_ips_sample[0] || 'full'})</option>` +
         subnet.available_ips_sample.map(ip => `<option value="${esc(ip)}">${esc(ip)}</option>`).join('');
       if (prevIP && subnet.available_ips_sample.includes(prevIP)) ipSel.value = prevIP;
 
-      document.getElementById('b-max-hint').textContent = 'maks ' + subnet.available_count;
+      document.getElementById('b-max-hint').textContent = 'max ' + subnet.available_count;
       const bCount = document.getElementById('b-count');
       bCount.max = Math.max(1, subnet.available_count);
 
@@ -596,7 +640,7 @@
       document.getElementById('clients-count').textContent = clients.length;
       const cBody = document.getElementById('clients-tbody');
       if (clients.length === 0) {
-        cBody.innerHTML = `<tr><td colspan="5" class="empty">Belum ada klien VPN. Buat config baru di atas.</td></tr>`;
+        cBody.innerHTML = `<tr><td colspan="5" class="empty">No VPN clients yet. Create a new config above.</td></tr>`;
       } else {
         cBody.innerHTML = clients.map(c => {
           const statusBadge = !c.enabled
@@ -615,7 +659,7 @@
                 <button class="btn btn-sm" onclick="showConfig('${esc(c.id)}','${esc(c.name)}')">Config</button>
                 <button class="btn btn-ghost btn-sm" onclick="prefillForward('${esc(c.id)}')">+ Forward</button>
                 <button class="btn ${c.enabled ? 'btn-warn' : 'btn-ok'} btn-sm" onclick="toggleClient('${esc(c.id)}')">${c.enabled ? 'Disable' : 'Enable'}</button>
-                <button class="btn btn-danger btn-sm" onclick="deleteClient('${esc(c.id)}','${esc(c.name)}')">Hapus</button>
+                <button class="btn btn-danger btn-sm" onclick="deleteClient('${esc(c.id)}','${esc(c.name)}')">Delete</button>
               </div>
             </td>
           </tr>`;
@@ -626,7 +670,7 @@
       const fClient = document.getElementById('f-client');
       const prevClient = fClient.value;
       fClient.innerHTML = clients.length === 0
-        ? `<option value="">-- Buat klien VPN dulu --</option>`
+        ? `<option value="">-- Create a VPN client first --</option>`
         : clients.map(c => `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.ip)})</option>`).join('');
       if (prevClient && clients.some(c => c.id === prevClient)) fClient.value = prevClient;
 
@@ -636,7 +680,7 @@
       const presets = server.available_forward_ports || [];
       if (presets.length > 0) {
         pWrap.classList.remove('hidden');
-        pWrap.innerHTML = `<span class="sub" style="align-self:center;margin-right:4px;">Port provider:</span>` +
+        pWrap.innerHTML = `<span class="sub" style="align-self:center;margin-right:4px;">Provider ports:</span>` +
           presets.map(p => {
             const isUsed = usedPorts.has(p);
             return `<button type="button" class="chip ${isUsed ? 'used' : ''}" ${isUsed ? 'disabled' : `onclick="document.getElementById('f-listen').value=${p}"`}>${p}</button>`;
@@ -648,7 +692,7 @@
       // Forwards table
       const fBody = document.getElementById('forwards-tbody');
       if (forwards.length === 0) {
-        fBody.innerHTML = `<tr><td colspan="5" class="empty">Belum ada aturan port forward.</td></tr>`;
+        fBody.innerHTML = `<tr><td colspan="5" class="empty">No port forwarding rules configured.</td></tr>`;
       } else {
         fBody.innerHTML = forwards.map(f => `<tr>
           <td>${esc(f.label || '-')}</td>
@@ -661,7 +705,7 @@
           <td>
             <div class="actions">
               <button class="btn ${f.enabled ? 'btn-warn' : 'btn-ok'} btn-sm" onclick="toggleForward('${esc(f.id)}')">${f.enabled ? 'Disable' : 'Enable'}</button>
-              <button class="btn btn-danger btn-sm" onclick="deleteForward('${esc(f.id)}')">Hapus</button>
+              <button class="btn btn-danger btn-sm" onclick="deleteForward('${esc(f.id)}')">Delete</button>
             </div>
           </td>
         </tr>`).join('');
@@ -673,7 +717,7 @@
         STATE = await api('/api/overview');
         render();
       } catch (e) {
-        toast('Gagal memuat data: ' + e.message, true);
+        toast('Failed to load overview: ' + e.message, true);
       }
     }
 
@@ -687,7 +731,7 @@
             available_forward_ports: document.getElementById('set-fwd-ports').value.trim()
           })
         });
-        toast('Pengaturan disimpan');
+        toast('Settings saved');
         await loadOverview();
       } catch (e) {
         toast(e.message, true);
@@ -709,7 +753,7 @@
         document.getElementById('c-name').value = '';
         await loadOverview();
         const cli = res.created[0];
-        toast(`Config ${cli.name} (${cli.ip}) dibuat`);
+        toast(`Config ${cli.name} (${cli.ip}) created`);
         showConfig(cli.id, cli.name);
       } catch (e) {
         toast(e.message, true);
@@ -729,7 +773,7 @@
           })
         });
         await loadOverview();
-        toast(`Berhasil membuat ${res.created.length} config baru`);
+        toast(`Generated ${res.created.length} new client config(s)`);
       } catch (e) {
         toast(e.message, true);
       }
@@ -738,7 +782,7 @@
     async function showConfig(id, name) {
       try {
         const conf = await api(`/api/clients/${encodeURIComponent(id)}/config`);
-        document.getElementById('modal-title').textContent = `Config WireGuard — ${name}`;
+        document.getElementById('modal-title').textContent = `WireGuard Config — ${name}`;
         document.getElementById('modal-conf').textContent = conf;
         document.getElementById('modal-download').href = `/api/clients/${encodeURIComponent(id)}/config?download=1`;
         document.getElementById('modal-bg').style.display = 'flex';
@@ -751,19 +795,6 @@
       document.getElementById('modal-bg').style.display = 'none';
     }
 
-    async function copyText(txt) {
-      try {
-        await navigator.clipboard.writeText(txt);
-        toast('Disalin ke clipboard');
-      } catch {
-        toast('Gagal menyalin otomatis, silakan salin manual', true);
-      }
-    }
-
-    function copyModalConf() {
-      copyText(document.getElementById('modal-conf').textContent);
-    }
-
     async function toggleClient(id) {
       try {
         await api(`/api/clients/${encodeURIComponent(id)}/toggle`, { method: 'POST' });
@@ -774,10 +805,10 @@
     }
 
     async function deleteClient(id, name) {
-      if (!confirm(`Hapus klien "${name}"? IP akan dikembalikan ke pool subnet dan semua port forward klien ini akan ditutup.`)) return;
+      if (!confirm(`Delete client "${name}"? Its IP will be returned to the subnet pool and all port forwards for this client will be closed.`)) return;
       try {
         await api(`/api/clients/${encodeURIComponent(id)}`, { method: 'DELETE' });
-        toast(`Klien ${name} dihapus`);
+        toast(`Client ${name} deleted`);
         await loadOverview();
       } catch (e) {
         toast(e.message, true);
@@ -789,8 +820,8 @@
       const listen_port = parseInt(document.getElementById('f-listen').value, 10);
       const target_port = parseInt(document.getElementById('f-target').value, 10);
       const label = document.getElementById('f-label').value.trim();
-      if (!client_id) return toast('Pilih klien VPN tujuan dulu', true);
-      if (!listen_port || !target_port) return toast('Isi Port Publik dan Port Target klien', true);
+      if (!client_id) return toast('Please select a target VPN client first', true);
+      if (!listen_port || !target_port) return toast('Please enter both Public Port and Client Target Port', true);
       try {
         await api('/api/forwards', {
           method: 'POST',
@@ -799,7 +830,7 @@
         });
         document.getElementById('f-listen').value = '';
         document.getElementById('f-label').value = '';
-        toast(`Port forward :${listen_port} -> :${target_port} aktif`);
+        toast(`Port forward :${listen_port} -> :${target_port} enabled`);
         await loadOverview();
       } catch (e) {
         toast(e.message, true);
@@ -816,10 +847,10 @@
     }
 
     async function deleteForward(id) {
-      if (!confirm('Hapus aturan port forward ini?')) return;
+      if (!confirm('Delete this port forwarding rule?')) return;
       try {
         await api(`/api/forwards/${encodeURIComponent(id)}`, { method: 'DELETE' });
-        toast('Port forward dihapus');
+        toast('Port forward deleted');
         await loadOverview();
       } catch (e) {
         toast(e.message, true);
