@@ -4,28 +4,104 @@
 # =============================================================================
 # Works without /dev/net/tun and without systemd (Docker, Podman, proot/Altare).
 #
-# Usage:
-#   chmod +x setup.sh
-#   ./setup.sh [OPTIONS]
+# Recommended usage (via .env file):
+#   cp .env.example .env
+#   nano .env
+#   ./setup.sh
 #
-# Example:
-#   ./setup.sh \
-#     --subnet 172.31.255.0/24 \
-#     --wg-port 26276 \
-#     --web-port 26280 \
-#     --web-user admin \
-#     --web-pass 'StrongPassword123!' \
-#     --public-ip 172.241.7.165 \
-#     --fwd-ports 26279,26281
+# Uninstall:
+#   ./setup.sh --uninstall
+#   ./setup.sh --uninstall --keep-data
 # =============================================================================
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+log()      { printf '[wg-hub setup] %s\n' "$*"; }
+log_warn() { printf '[wg-hub setup] WARNING: %s\n' "$*" >&2; }
+log_err()  { printf '[wg-hub setup] ERROR: %s\n' "$*" >&2; }
+
+usage() {
+  cat <<'EOF'
+Usage:
+  cp .env.example .env && nano .env && ./setup.sh
+
+Options:
+  --env-file <PATH>      Load configuration from a custom .env file (default: ./.env)
+  --uninstall            Stop wg-hub and cleanly remove binary & WORK_DIR (/opt/vpn)
+  --keep-data            With --uninstall: keep state.json, config.json, keys & *.conf
+  -h, --help             Show this help
+
+All configuration variables can be set in .env (see .env.example):
+  VPN_SUBNET, SERVER_WG_IP, VPN_PORT_UDP, PUBLIC_IP,
+  WEBUI_PORT, WEBUI_USER, WEBUI_PASS, FORWARD_PORTS,
+  EGRESS_ENABLED, EGRESS_BIND_IP, EGRESS_DNS,
+  WORK_DIR, BIN_PATH, WG_HUB_BIN, SKIP_BUILD, GO_VERSION
+
+Optional CLI overrides (if preferred over .env):
+  --subnet, --server-ip, --wg-port, --web-port, --web-user, --web-pass,
+  --public-ip, --fwd-ports, --egress, --egress-bind-ip, --egress-dns,
+  --work-dir, --binary, --skip-build
+EOF
+}
+
+# Safely load KEY=VALUE pairs from a .env file (CRLF-safe, ignores comments/blank lines).
+load_env_file() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    # Skip blank lines and comments
+    [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]] && continue
+    # Strip optional leading "export "
+    line="${line#export }"
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    # Trim whitespace around key
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    # Trim leading/trailing spaces on value, then strip matching outer quotes
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ ${#val} -ge 2 ]]; then
+      if [[ "${val:0:1}" == '"' && "${val: -1}" == '"' ]]; then
+        val="${val:1:${#val}-2}"
+      elif [[ "${val:0:1}" == "'" && "${val: -1}" == "'" ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+    fi
+    printf -v "$key" '%s' "$val"
+  done < "$file"
+}
+
+# Pre-scan for --env-file, --work-dir, -h/--help before loading .env
+ENV_FILE="${ENV_FILE:-${SCRIPT_DIR}/.env}"
+CLI_ARGS=("$@")
+i=0
+while [[ $i -lt ${#CLI_ARGS[@]} ]]; do
+  case "${CLI_ARGS[$i]}" in
+    --env-file)
+      [[ $((i + 1)) -lt ${#CLI_ARGS[@]} ]] || { log_err "--env-file requires a path"; exit 1; }
+      ENV_FILE="${CLI_ARGS[$((i + 1))]}"
+      i=$((i + 2))
+      ;;
+    -h|--help)
+      usage; exit 0
+      ;;
+    *)
+      i=$((i + 1))
+      ;;
+  esac
+done
+
+# 1) Defaults
 WORK_DIR="${WORK_DIR:-/opt/vpn}"
 BIN_PATH="${BIN_PATH:-/usr/local/bin/wg-hub}"
-PREBUILT_BIN="${WG_HUB_BIN:-}"
+WG_HUB_BIN="${WG_HUB_BIN:-}"
 VPN_SUBNET="${VPN_SUBNET:-172.31.255.0/24}"
 SERVER_WG_IP="${SERVER_WG_IP:-}"
 VPN_PORT_UDP="${VPN_PORT_UDP:-26276}"
@@ -42,55 +118,51 @@ DO_UNINSTALL="${DO_UNINSTALL:-0}"
 KEEP_DATA="${KEEP_DATA:-0}"
 GO_VERSION="${GO_VERSION:-1.25.6}"
 
-log()      { printf '[wg-hub setup] %s\n' "$*"; }
-log_warn() { printf '[wg-hub setup] WARNING: %s\n' "$*" >&2; }
-log_err()  { printf '[wg-hub setup] ERROR: %s\n' "$*" >&2; }
+# 2) Preserve previous runtime settings if re-running setup.sh
+if [[ -f "${WORK_DIR}/wg-hub.env" ]]; then
+  load_env_file "${WORK_DIR}/wg-hub.env"
+fi
 
-usage() {
-  cat <<'EOF'
-Usage: ./setup.sh [OPTIONS]
+# 3) Load .env (overrides defaults and previous wg-hub.env)
+if [[ -f "$ENV_FILE" ]]; then
+  log "Loading configuration from ${ENV_FILE}"
+  load_env_file "$ENV_FILE"
+  # Re-check WORK_DIR/wg-hub.env only for preserving WEBUI_PASS if .env left WEBUI_PASS empty
+  if [[ -z "$WEBUI_PASS" && -f "${WORK_DIR}/wg-hub.env" ]]; then
+    prev_pass="$(awk -F= '/^WEBUI_PASS=/{print substr($0, index($0,$2)); exit}' "${WORK_DIR}/wg-hub.env" 2>/dev/null || true)"
+    [[ -n "$prev_pass" ]] && WEBUI_PASS="$prev_pass"
+  fi
+fi
 
-Options:
-  --subnet <CIDR>        WireGuard IPv4 subnet (default: 172.31.255.0/24)
-  --server-ip <IP>       Server IP inside subnet (default: first usable host)
-  --wg-port <PORT>       WireGuard UDP listen port (default: 26276)
-  --web-port <PORT>      WebUI HTTP TCP port, 0 to disable (default: 8080)
-  --web-user <USER>      WebUI Basic Auth username (default: admin)
-  --web-pass <PASS>      WebUI Basic Auth password (default: auto-generated)
-  --public-ip <IP>       Public IP/hostname for client configs (default: auto-detect)
-  --fwd-ports <PORTS>    Preset provider ports for forwarding, e.g. 26279,26280
-  --egress               Enable opt-in full-tunnel egress (0.0.0.0/0 -> server public IP)
-  --egress-bind-ip <IP>  Optional outbound IPv4 bind address (auto-fallback in NAT)
-  --egress-dns <DNS>     DNS servers for full-tunnel client configs (default: 1.1.1.1, 8.8.8.8)
-  --work-dir <DIR>       Data/config directory (default: /opt/vpn)
-  --binary <PATH>        Install from prebuilt wg-hub binary instead of compiling
-  --skip-build           Reuse existing /usr/local/bin/wg-hub binary
-  --uninstall            Stop wg-hub and cleanly remove binary & WORK_DIR (/opt/vpn)
-  --keep-data            With --uninstall: keep state.json, config.json, keys & *.conf
-  -h, --help             Show this help
-EOF
-}
-
+# 4) Optional CLI flag overrides (highest priority)
+PREBUILT_BIN="${WG_HUB_BIN}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --subnet)     VPN_SUBNET="$2"; shift 2 ;;
-    --server-ip)  SERVER_WG_IP="$2"; shift 2 ;;
-    --wg-port)    VPN_PORT_UDP="$2"; shift 2 ;;
-    --web-port)   WEBUI_PORT="$2"; shift 2 ;;
-    --web-user)   WEBUI_USER="$2"; shift 2 ;;
-    --web-pass)   WEBUI_PASS="$2"; shift 2 ;;
+    --env-file)       shift 2 ;;
+    --subnet)         VPN_SUBNET="$2"; shift 2 ;;
+    --server-ip)      SERVER_WG_IP="$2"; shift 2 ;;
+    --wg-port)        VPN_PORT_UDP="$2"; shift 2 ;;
+    --web-port)       WEBUI_PORT="$2"; shift 2 ;;
+    --web-user)       WEBUI_USER="$2"; shift 2 ;;
+    --web-pass)       WEBUI_PASS="$2"; shift 2 ;;
     --public-ip)      PUBLIC_IP="$2"; shift 2 ;;
-    --fwd-ports)      FORWARD_PORTS="$2"; shift 2 ;;
+    --fwd-ports)
+      if [[ $# -ge 2 && "$2" != --* ]]; then
+        FORWARD_PORTS="$2"; shift 2
+      else
+        FORWARD_PORTS=""; shift
+      fi
+      ;;
     --egress)         EGRESS_ENABLED=1; shift ;;
     --egress-bind-ip) EGRESS_BIND_IP="$2"; shift 2 ;;
     --egress-dns)     EGRESS_DNS="$2"; shift 2 ;;
     --work-dir)       WORK_DIR="$2"; shift 2 ;;
-    --binary)     PREBUILT_BIN="$2"; shift 2 ;;
-    --skip-build) SKIP_BUILD=1; shift ;;
-    --uninstall)  DO_UNINSTALL=1; shift ;;
-    --keep-data)  KEEP_DATA=1; shift ;;
-    -h|--help)    usage; exit 0 ;;
-    *)            log_err "Unknown option: $1"; usage >&2; exit 1 ;;
+    --binary)         PREBUILT_BIN="$2"; shift 2 ;;
+    --skip-build)     SKIP_BUILD=1; shift ;;
+    --uninstall)      DO_UNINSTALL=1; shift ;;
+    --keep-data)      KEEP_DATA=1; shift ;;
+    -h|--help)        usage; exit 0 ;;
+    *)                log_err "Unknown option: $1"; usage >&2; exit 1 ;;
   esac
 done
 
@@ -259,12 +331,6 @@ main() {
   mkdir -p "$WORK_DIR"
   chmod 700 "$WORK_DIR"
 
-  # Preserve existing WebUI credentials if re-running setup.sh without explicit --web-pass.
-  if [[ -f "${WORK_DIR}/wg-hub.env" ]]; then
-    # shellcheck disable=SC1091
-    source "${WORK_DIR}/wg-hub.env" || true
-  fi
-
   detect_public_ip
   if [[ -z "$WEBUI_PASS" && "$WEBUI_PORT" != "0" ]]; then
     WEBUI_PASS="$(generate_password)"
@@ -284,18 +350,24 @@ main() {
     web_addr="0.0.0.0:${WEBUI_PORT}"
   fi
 
-  # Initialize or migrate state.json + config.json
+  # Normalize EGRESS_ENABLED to true/false
+  local egress_flag="false"
+  case "${EGRESS_ENABLED,,}" in
+    1|true|yes|on) egress_flag="true" ;;
+  esac
+
+  # Initialize or update state.json + config.json
   local init_args=(
     -init
     -state "${WORK_DIR}/state.json"
     -c "${WORK_DIR}/config.json"
     -subnet "$VPN_SUBNET"
     -port "$VPN_PORT_UDP"
+    "-egress=${egress_flag}"
   )
   [[ -n "$SERVER_WG_IP" ]]   && init_args+=(-server-ip "$SERVER_WG_IP")
   [[ -n "$PUBLIC_IP" ]]      && init_args+=(-public-ip "$PUBLIC_IP")
   [[ -n "$FORWARD_PORTS" ]]  && init_args+=(-fwd-ports "$FORWARD_PORTS")
-  [[ "$EGRESS_ENABLED" == "1" ]] && init_args+=(-egress)
   [[ -n "$EGRESS_BIND_IP" ]] && init_args+=(-egress-bind-ip "$EGRESS_BIND_IP")
   [[ -n "$EGRESS_DNS" ]]     && init_args+=(-egress-dns "$EGRESS_DNS")
 
@@ -307,6 +379,7 @@ main() {
 WORK_DIR=${WORK_DIR}
 BIN_PATH=${BIN_PATH}
 VPN_SUBNET=${VPN_SUBNET}
+SERVER_WG_IP=${SERVER_WG_IP}
 VPN_PORT_UDP=${VPN_PORT_UDP}
 WEBUI_PORT=${WEBUI_PORT}
 WEBUI_ADDR=${web_addr}
@@ -316,7 +389,7 @@ PUBLIC_IP=${PUBLIC_IP}
 FORWARD_PORTS=${FORWARD_PORTS}
 EGRESS_ENABLED=${EGRESS_ENABLED}
 EGRESS_BIND_IP=${EGRESS_BIND_IP}
-EGRESS_DNS=${EGRESS_DNS}
+EGRESS_DNS="${EGRESS_DNS}"
 EOF
   chmod 0600 "${WORK_DIR}/wg-hub.env"
 
@@ -388,10 +461,10 @@ EOF
     echo " WebUI User     : ${WEBUI_USER}"
     echo " WebUI Password : ${WEBUI_PASS}"
   else
-    echo " WebUI          : disabled (--web-port 0)"
+    echo " WebUI          : disabled (WEBUI_PORT=0)"
   fi
   echo " Peer-to-Peer   : True L3 Hairpin (client-to-client ping/TCP/UDP enabled)"
-  echo " Egress Mode    : $([[ "$EGRESS_ENABLED" == "1" ]] && echo "ENABLED (opt-in 0.0.0.0/0 -> ${PUBLIC_IP:-default route})" || echo "disabled (split-tunnel LAN default)")"
+  echo " Egress Mode    : $([[ "$egress_flag" == "true" ]] && echo "ENABLED (opt-in 0.0.0.0/0 -> ${PUBLIC_IP:-default route})" || echo "disabled (split-tunnel LAN default)")"
   echo " Helper Scripts : ${WORK_DIR}/{start,stop,restart,status}.sh"
   echo " Log            : ${WORK_DIR}/wg-hub.log"
   echo "================================================================="

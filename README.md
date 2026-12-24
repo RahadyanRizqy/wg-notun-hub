@@ -22,31 +22,43 @@ A single, zero-dependency static Go binary (`CGO_ENABLED=0`) that runs a **WireG
 - **Opt-In Full-Tunnel Egress (`0.0.0.0/0`):**
   - Disabled by default (`egress.enabled = false`) for Tailscale-like split-tunnel LAN behavior.
   - Enable via `--egress` or live in WebUI **Settings**, then toggle individual clients between **Split-Tunnel (`LAN`)** and **Full-Tunnel (`0.0.0.0/0` + `DNS`)** to route internet TCP, UDP, and DNS (`:53`) through the server's outbound IPv4 address.
-- **One-Command Setup & Clean Uninstall (`setup.sh`):**
+- **`.env`-Driven Setup & Clean Uninstall (`setup.sh`):**
+  - Configure everything in `.env` (copied from `.env.example`) and run `./setup.sh` with no CLI flags required — keeping passwords out of shell history and Git.
   - Automatically migrates existing `/opt/vpn/config.json` and `client-*.conf` files if upgrading, installs standalone lifecycle scripts, and provides `--uninstall` / `--keep-data`.
 
 ---
 
-## Quick Start (`setup.sh`)
+## Quick Start (`.env` + `setup.sh`)
 
-### Option A — Clone & Build on the Server
+### Option A — Clone & Run on the Server
 
 ```bash
 git clone https://github.com/RahadyanRizqy/wg-notun-hub.git
 cd wg-notun-hub
-chmod +x setup.sh
-
-./setup.sh \
-  --subnet 172.31.255.0/24 \
-  --wg-port 28503 \
-  --web-port 28504 \
-  --web-user admin \
-  --web-pass 'ChangeThisStrongPassword123!' \
-  --public-ip 142.0.198.228 \
-  --fwd-ports 26279,26281
+cp .env.example .env
+nano .env
+./setup.sh
 ```
 
-Add `--egress` if you also want opt-in full-tunnel (`0.0.0.0/0`) internet egress enabled out of the box.
+Example `.env`:
+
+```dotenv
+VPN_SUBNET=172.31.31.0/24
+VPN_PORT_UDP=36887
+PUBLIC_IP=170.23.97.50
+
+WEBUI_PORT=36931
+WEBUI_USER=admin
+WEBUI_PASS=ChangeThisStrongPassword123!
+
+# Optional provider forward ports for quick-pick chips in WebUI (leave empty if none)
+FORWARD_PORTS=
+
+# Set 1 to enable opt-in full-tunnel egress (0.0.0.0/0 -> server public IP)
+EGRESS_ENABLED=0
+EGRESS_BIND_IP=
+EGRESS_DNS="1.1.1.1, 8.8.8.8"
+```
 
 > If `go` is not installed on the server, `setup.sh` automatically downloads a temporary Go toolchain to `/tmp`, compiles the static `/usr/local/bin/wg-hub` binary, and removes `/tmp` afterward.
 
@@ -56,38 +68,43 @@ Add `--egress` if you also want opt-in full-tunnel (`0.0.0.0/0`) internet egress
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o wg-hub-linux-amd64 .
 ```
 
-Place `wg-hub-linux-amd64` next to `setup.sh` on the server and run `./setup.sh ...` — it automatically installs the prebuilt binary without needing Go on the server.
+Place `wg-hub-linux-amd64` next to `setup.sh` and `.env` on the server, then run `./setup.sh` — it automatically installs the prebuilt binary without needing Go on the server.
 
-### Updating an Existing Installation
+### Updating Settings or Upgrading
+
+Edit `.env` (or pull new code) and re-run `./setup.sh`:
 
 ```bash
 cd wg-notun-hub && git pull && ./setup.sh
 ```
 
-Existing clients, keys, forward rules, and WebUI credentials in `/opt/vpn/` are preserved automatically.
+Existing clients, keys, forward rules, and auto-generated WebUI passwords (if `WEBUI_PASS` is left blank in `.env`) are preserved automatically.
 
 ---
 
-## `setup.sh` Options
+## Configuration Reference (`.env`)
 
-| Flag | Default | Description |
+All settings are read from `./.env` (or a custom file via `./setup.sh --env-file /path/to/custom.env`). Precedence: defaults < previous `/opt/vpn/wg-hub.env` < `.env` < optional CLI flags.
+
+| `.env` Variable | Default | Description |
 | :--- | :--- | :--- |
-| `--subnet <CIDR>` | `172.31.255.0/24` | WireGuard IPv4 LAN subnet (`/16`–`/30`). |
-| `--server-ip <IP>` | First usable host | Server virtual IP inside the subnet (e.g., `172.31.255.1`). |
-| `--wg-port <PORT>` | `26276` | WireGuard UDP listen port. |
-| `--web-port <PORT>` | `8080` | WebUI HTTP TCP port (`0` to disable WebUI). |
-| `--web-user <USER>` | `admin` | WebUI HTTP Basic Auth username. |
-| `--web-pass <PASS>` | Auto-generated | WebUI HTTP Basic Auth password (saved in `/opt/vpn/wg-hub.env`). |
-| `--public-ip <IP>` | Auto-detected | Public IP/hostname written into generated client `.conf` files. |
-| `--fwd-ports <PORTS>` | *(empty)* | Optional preset provider ports shown as quick-pick chips in WebUI (e.g., `26279,26281` or `26279-26285`). |
-| `--egress` | `false` | Enable opt-in userspace full-tunnel egress (`0.0.0.0/0` TCP/UDP/DNS via server outbound IP). |
-| `--egress-bind-ip <IP>` | *(auto)* | Optional outbound IPv4 bind address (auto-falls back in NAT containers). |
-| `--egress-dns <DNS>` | `1.1.1.1, 8.8.8.8` | DNS servers added to full-tunnel client `.conf` files. |
-| `--work-dir <DIR>` | `/opt/vpn` | Directory for state, configs, logs, and helper scripts. |
-| `--binary <PATH>` | *(auto)* | Install from a specific prebuilt binary path. |
-| `--skip-build` | `false` | Reuse existing `/usr/local/bin/wg-hub`. |
-| `--uninstall` | `false` | Stop `wg-hub` and cleanly remove `/usr/local/bin/wg-hub` and `WORK_DIR`. |
-| `--keep-data` | `false` | With `--uninstall`: keep `state.json`, `config.json`, `keys.env`, and `*.conf`. |
+| `VPN_SUBNET` | `172.31.255.0/24` | WireGuard IPv4 LAN subnet (`/16`–`/30`). |
+| `SERVER_WG_IP` | First usable host | Optional server virtual IP inside `VPN_SUBNET` (e.g., `.1`). |
+| `VPN_PORT_UDP` | `26276` | WireGuard UDP listen port. |
+| `PUBLIC_IP` | Auto-detected | Public IP/hostname written into generated client `.conf` files. |
+| `WEBUI_PORT` | `8080` | WebUI HTTP TCP port (`0` to disable WebUI). |
+| `WEBUI_USER` | `admin` | WebUI HTTP Basic Auth username. |
+| `WEBUI_PASS` | Auto-generated | WebUI HTTP Basic Auth password (saved in `/opt/vpn/wg-hub.env`). |
+| `FORWARD_PORTS` | *(empty)* | Optional preset provider ports shown as quick-pick chips in WebUI (e.g., `26279,26281` or `26279-26285`). |
+| `EGRESS_ENABLED` | `0` | Set `1` (or `true`) to enable opt-in userspace full-tunnel egress (`0.0.0.0/0` TCP/UDP/DNS). |
+| `EGRESS_BIND_IP` | *(auto)* | Optional outbound IPv4 bind address (auto-falls back in NAT containers). |
+| `EGRESS_DNS` | `1.1.1.1, 8.8.8.8` | DNS servers added to full-tunnel client `.conf` files. |
+| `WORK_DIR` | `/opt/vpn` | Directory for state, configs, logs, and helper scripts. |
+| `BIN_PATH` | `/usr/local/bin/wg-hub` | Target path for the installed binary. |
+| `WG_HUB_BIN` | *(auto)* | Optional path to a specific prebuilt binary. |
+| `SKIP_BUILD` | `0` | Set `1` to reuse the existing binary at `BIN_PATH`. |
+
+CLI utility flags: `--env-file <PATH>`, `--uninstall`, `--keep-data`, `--help` (optional flag overrides like `--wg-port` / `--web-port` remain supported for backward compatibility).
 
 ---
 

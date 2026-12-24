@@ -1449,6 +1449,7 @@ func main() {
 		EgressBindIP:          *egressBindIP,
 		EgressMaxConns:        *egressMaxConns,
 		EgressDNS:             *egressDNS,
+		ForceSync:             *initOnly,
 	})
 	if err != nil {
 		log.Fatalf("state/config error: %v", err)

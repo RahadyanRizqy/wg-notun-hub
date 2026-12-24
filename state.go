@@ -132,6 +132,7 @@ type InitOptions struct {
 	EgressBindIP          string
 	EgressMaxConns        int
 	EgressDNS             string
+	ForceSync             bool
 }
 
 func generateWGKeypair() (privB64, pubB64 string, err error) {
@@ -242,13 +243,40 @@ func loadOrInitState(opts InitOptions) (*StateStore, error) {
 			if err := store.normalizeAndValidate(); err != nil {
 				return nil, err
 			}
-			// Allow updating public endpoint, forward ports, or explicit egress CLI flags on re-init.
+			// Allow updating server settings when re-running setup.sh (-init / ForceSync) or filling unset fields.
 			changed := false
-			if opts.PublicIP != "" && store.state.Server.PublicEndpoint == "" {
-				store.state.Server.PublicEndpoint = fmt.Sprintf("%s:%d", opts.PublicIP, store.state.Server.ListenPort)
+			if opts.ForceSync && opts.ListenPort > 0 && store.state.Server.ListenPort != opts.ListenPort {
+				store.state.Server.ListenPort = opts.ListenPort
 				changed = true
 			}
-			if len(opts.AvailableForwardPorts) > 0 && len(store.state.Server.AvailableForwardPorts) == 0 {
+			if opts.ForceSync && len(store.state.Clients) == 0 && opts.Subnet != "" {
+				if pfx, err := netip.ParsePrefix(opts.Subnet); err == nil {
+					if firstHost, lastHost, err := subnetHostRange(pfx); err == nil {
+						masked := pfx.Masked().String()
+						srvIP := uint32ToIPv4(firstHost)
+						if opts.ServerIP != "" {
+							if parsed, err := netip.ParseAddr(opts.ServerIP); err == nil && pfx.Contains(parsed) {
+								if v := ipv4ToUint32(parsed); v >= firstHost && v <= lastHost {
+									srvIP = parsed
+								}
+							}
+						}
+						if store.state.Server.Subnet != masked || store.state.Server.ServerIP != srvIP.String() {
+							store.state.Server.Subnet = masked
+							store.state.Server.ServerIP = srvIP.String()
+							changed = true
+						}
+					}
+				}
+			}
+			if opts.PublicIP != "" {
+				newEP := fmt.Sprintf("%s:%d", opts.PublicIP, store.state.Server.ListenPort)
+				if (opts.ForceSync || store.state.Server.PublicEndpoint == "") && store.state.Server.PublicEndpoint != newEP {
+					store.state.Server.PublicEndpoint = newEP
+					changed = true
+				}
+			}
+			if len(opts.AvailableForwardPorts) > 0 && (opts.ForceSync || len(store.state.Server.AvailableForwardPorts) == 0) {
 				store.state.Server.AvailableForwardPorts = opts.AvailableForwardPorts
 				changed = true
 			}

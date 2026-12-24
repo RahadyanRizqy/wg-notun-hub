@@ -1,6 +1,6 @@
 # Product Requirements Document (PRD) — `wg-hub` (`wg-notun-hub`)
 
-- **Version:** 1.2.0
+- **Version:** 1.3.0
 - **Status:** Implemented & Verified
 - **Repository:** `https://github.com/RahadyanRizqy/wg-notun-hub`
 - **Target Runtime:** Unprivileged Linux containers & `proot` sandboxes (no `/dev/net/tun`, `CapEff: 0`, no `systemd`, no `iptables`)
@@ -91,8 +91,11 @@ Deliver a **single, zero-dependency static Go binary (`wg-hub`)** with an embedd
 - Persist canonical state atomically in `/opt/vpn/state.json` (`0600`) while syncing `/opt/vpn/config.json` (`0600`) for backward compatibility.
 - Automatically migrate legacy `/opt/vpn/config.json` and sibling `client-*.conf` files on first startup.
 
-### FR-7: Deployment & Clean Uninstall (`setup.sh`)
-- Single script (`setup.sh`) supporting prebuilt binaries (`wg-hub-linux-<arch>`), explicit `--binary`, or automatic compilation (temporarily downloading Go into `/tmp` if absent and cleaning up afterward).
+### FR-7: `.env`-Driven Deployment & Clean Uninstall (`setup.sh`)
+- Provide a committed `.env.example` template while gitignoring `.env` so credentials and server IPs are never accidentally committed and never leak into shell command history.
+- `setup.sh` reads all configuration directly from `./.env` (or `--env-file <PATH>`) with CRLF-safe parsing, allowing zero-flag execution (`cp .env.example .env && nano .env && ./setup.sh`), while keeping optional CLI overrides backward-compatible.
+- Re-running `./setup.sh` after editing `.env` synchronizes updated ports, public endpoint, preset forward ports, and egress settings cleanly into `state.json` + `config.json` without losing existing clients or keys.
+- Automatically handle prebuilt binaries (`wg-hub-linux-<arch>`), explicit `WG_HUB_BIN`, or on-server compilation (temporarily downloading Go into `/tmp` if absent and cleaning up afterward).
 - Generate standalone container-friendly scripts: `/opt/vpn/{start,stop,restart,status}.sh` and `/opt/vpn/wg-hub.env` (`0600`).
 - Support `--uninstall` (clean removal of daemon, binary, and `WORK_DIR` with unsafe-path guardrails) and `--uninstall --keep-data` (preserve `state.json`, `config.json`, `keys.env`, and `*.conf`).
 
@@ -151,7 +154,7 @@ All `/api/*` endpoints and `/` are protected by HTTP Basic Auth (`constant-time`
 
 - **Portability:** Fully static binary (`CGO_ENABLED=0`), verified on `linux/amd64` (~9.5 MB).
 - **Resource Footprint:** Measured at ~14 MB RSS and `<1%` idle CPU inside a `proot` sandbox.
-- **Secret Hygiene:** `state.json`, `config.json`, `wg-hub.env`, and Unix sockets are created with `0600` permissions; client private keys are never returned in `/api/overview` (only via explicit `/config` or `/qr` endpoints).
+- **Secret Hygiene:** `.env` is excluded via `.gitignore` (only `.env.example` is tracked), avoiding plaintext passwords in shell history or Git commits; `state.json`, `config.json`, `wg-hub.env`, and Unix sockets are created with `0600` permissions; client private keys are never returned in `/api/overview` (only via explicit `/config` or `/qr` endpoints).
 - **No Open Unauthenticated Proxy:** `setup.sh` auto-generates a 16-character password if `--web-pass` is omitted; egress traffic is accepted only from cryptographically authenticated WireGuard peers and is disabled by default.
 - **Zero External Asset Dependencies:** WebUI HTML/CSS/JS and PNG QR generation are embedded in the binary so everything works offline or behind strict firewalls.
 
