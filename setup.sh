@@ -374,23 +374,28 @@ main() {
   log "Initializing / validating WireGuard state..."
   "$BIN_PATH" "${init_args[@]}"
 
-  # Save runtime environment file (0600)
-  cat > "${WORK_DIR}/wg-hub.env" <<EOF
-WORK_DIR=${WORK_DIR}
-BIN_PATH=${BIN_PATH}
-VPN_SUBNET=${VPN_SUBNET}
-SERVER_WG_IP=${SERVER_WG_IP}
-VPN_PORT_UDP=${VPN_PORT_UDP}
-WEBUI_PORT=${WEBUI_PORT}
-WEBUI_ADDR=${web_addr}
-WEBUI_USER=${WEBUI_USER}
-WEBUI_PASS=${WEBUI_PASS}
-PUBLIC_IP=${PUBLIC_IP}
-FORWARD_PORTS=${FORWARD_PORTS}
-EGRESS_ENABLED=${EGRESS_ENABLED}
-EGRESS_BIND_IP=${EGRESS_BIND_IP}
-EGRESS_DNS="${EGRESS_DNS}"
-EOF
+write_env_kv() {
+  local k="$1" v="$2"
+  printf "%s='%s'\n" "$k" "${v//\'/\'\\\'\'}"
+}
+
+# Save runtime environment file (0600) safely quoted for shell source
+  {
+    write_env_kv WORK_DIR "$WORK_DIR"
+    write_env_kv BIN_PATH "$BIN_PATH"
+    write_env_kv VPN_SUBNET "$VPN_SUBNET"
+    write_env_kv SERVER_WG_IP "$SERVER_WG_IP"
+    write_env_kv VPN_PORT_UDP "$VPN_PORT_UDP"
+    write_env_kv WEBUI_PORT "$WEBUI_PORT"
+    write_env_kv WEBUI_ADDR "$web_addr"
+    write_env_kv WEBUI_USER "$WEBUI_USER"
+    write_env_kv WEBUI_PASS "$WEBUI_PASS"
+    write_env_kv PUBLIC_IP "$PUBLIC_IP"
+    write_env_kv FORWARD_PORTS "$FORWARD_PORTS"
+    write_env_kv EGRESS_ENABLED "$EGRESS_ENABLED"
+    write_env_kv EGRESS_BIND_IP "$EGRESS_BIND_IP"
+    write_env_kv EGRESS_DNS "$EGRESS_DNS"
+  } > "${WORK_DIR}/wg-hub.env"
   chmod 0600 "${WORK_DIR}/wg-hub.env"
 
   # Write helper scripts

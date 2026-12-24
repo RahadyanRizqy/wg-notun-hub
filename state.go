@@ -229,6 +229,39 @@ func parsePortList(raw string) []int {
 	return out
 }
 
+func resolveServerIP(pfx netip.Prefix, raw string) (netip.Addr, error) {
+	firstHost, lastHost, err := subnetHostRange(pfx)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return uint32ToIPv4(firstHost), nil
+	}
+	var parsed netip.Addr
+	if strings.HasPrefix(raw, ".") {
+		offset, err := strconv.ParseUint(strings.TrimPrefix(raw, "."), 10, 32)
+		if err != nil {
+			return netip.Addr{}, fmt.Errorf("invalid server_ip suffix %q", raw)
+		}
+		netAddr := ipv4ToUint32(pfx.Masked().Addr())
+		parsed = uint32ToIPv4(netAddr + uint32(offset))
+	} else {
+		parsed, err = netip.ParseAddr(raw)
+		if err != nil || !parsed.Is4() {
+			return netip.Addr{}, fmt.Errorf("invalid server_ip %q for subnet %s", raw, pfx)
+		}
+	}
+	if !pfx.Contains(parsed) {
+		return netip.Addr{}, fmt.Errorf("server_ip %q is outside subnet %s", parsed, pfx)
+	}
+	v := ipv4ToUint32(parsed)
+	if v < firstHost || v > lastHost {
+		return netip.Addr{}, fmt.Errorf("server_ip %q cannot be network or broadcast address", parsed)
+	}
+	return parsed, nil
+}
+
 func loadOrInitState(opts InitOptions) (*StateStore, error) {
 	store := &StateStore{
 		statePath:  opts.StatePath,
@@ -251,16 +284,8 @@ func loadOrInitState(opts InitOptions) (*StateStore, error) {
 			}
 			if opts.ForceSync && len(store.state.Clients) == 0 && opts.Subnet != "" {
 				if pfx, err := netip.ParsePrefix(opts.Subnet); err == nil {
-					if firstHost, lastHost, err := subnetHostRange(pfx); err == nil {
+					if srvIP, err := resolveServerIP(pfx, opts.ServerIP); err == nil {
 						masked := pfx.Masked().String()
-						srvIP := uint32ToIPv4(firstHost)
-						if opts.ServerIP != "" {
-							if parsed, err := netip.ParseAddr(opts.ServerIP); err == nil && pfx.Contains(parsed) {
-								if v := ipv4ToUint32(parsed); v >= firstHost && v <= lastHost {
-									srvIP = parsed
-								}
-							}
-						}
 						if store.state.Server.Subnet != masked || store.state.Server.ServerIP != srvIP.String() {
 							store.state.Server.Subnet = masked
 							store.state.Server.ServerIP = srvIP.String()
@@ -330,21 +355,9 @@ func loadOrInitState(opts InitOptions) (*StateStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid subnet %q: %w", subnetStr, err)
 	}
-	firstHost, lastHost, err := subnetHostRange(pfx)
+	serverIP, err := resolveServerIP(pfx, opts.ServerIP)
 	if err != nil {
 		return nil, err
-	}
-	serverIP := uint32ToIPv4(firstHost)
-	if opts.ServerIP != "" {
-		parsed, err := netip.ParseAddr(opts.ServerIP)
-		if err != nil || !pfx.Contains(parsed) {
-			return nil, fmt.Errorf("invalid server_ip %q for subnet %s", opts.ServerIP, pfx)
-		}
-		v := ipv4ToUint32(parsed)
-		if v < firstHost || v > lastHost {
-			return nil, fmt.Errorf("server_ip %q cannot be network or broadcast address", opts.ServerIP)
-		}
-		serverIP = parsed
 	}
 	listenPort := opts.ListenPort
 	if listenPort <= 0 {
