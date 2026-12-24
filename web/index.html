@@ -297,6 +297,25 @@
       margin: 10px 0;
       user-select: all;
     }
+    .qr-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      margin: 12px 0;
+      padding: 16px;
+      background: #080c17;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .qr-box img {
+      width: 260px;
+      height: 260px;
+      background: #ffffff;
+      border-radius: 8px;
+      padding: 8px;
+      image-rendering: pixelated;
+    }
     .hidden { display: none !important; }
     .empty { color: var(--muted); text-align: center; padding: 18px 8px; font-size: 0.86rem; }
   </style>
@@ -513,17 +532,35 @@
     </div>
   </div>
 
-  <!-- Config Modal -->
+  <!-- Config / Scan QR Modal -->
   <div id="modal-bg" class="modal-bg" onclick="if(event.target===this) closeModal()">
     <div class="modal">
       <div class="card-head">
         <h2 id="modal-title">Client Config</h2>
-        <button class="btn btn-ghost btn-sm" onclick="closeModal()">Close</button>
+        <div class="actions">
+          <div class="tabs">
+            <button id="mtab-text" class="tab-btn active" onclick="setModalTab('text')">Text Config</button>
+            <button id="mtab-qr" class="tab-btn" onclick="setModalTab('qr')">Scan QR</button>
+          </div>
+          <button class="btn btn-ghost btn-sm" onclick="closeModal()">Close</button>
+        </div>
       </div>
-      <pre id="modal-conf"></pre>
-      <div class="actions">
-        <button class="btn btn-sm" onclick="copyModalConf()">Copy Config</button>
-        <a id="modal-download" class="btn btn-ghost btn-sm" href="#">Download .conf</a>
+      <div id="modal-panel-text">
+        <pre id="modal-conf"></pre>
+        <div class="actions">
+          <button class="btn btn-sm" onclick="copyModalConf()">Copy Config</button>
+          <a id="modal-download" class="btn btn-ghost btn-sm" href="#">Download .conf</a>
+        </div>
+      </div>
+      <div id="modal-panel-qr" class="hidden">
+        <div class="qr-box">
+          <img id="modal-qr-img" alt="WireGuard Client QR Code" />
+          <div class="sub">Open the WireGuard app (Android / iOS) &rarr; <strong>+</strong> &rarr; <strong>Scan from QR code</strong></div>
+        </div>
+        <div class="actions">
+          <a id="modal-qr-download" class="btn btn-sm" href="#">Download QR (.png)</a>
+          <a id="modal-download-2" class="btn btn-ghost btn-sm" href="#">Download .conf</a>
+        </div>
       </div>
     </div>
   </div>
@@ -695,7 +732,8 @@
             <td class="mono sub">↓ ${fmtBytes(c.rx_bytes)}<br/>↑ ${fmtBytes(c.tx_bytes)}</td>
             <td>
               <div class="actions">
-                <button class="btn btn-sm" onclick="showConfig('${esc(c.id)}','${esc(c.name)}')">Config</button>
+                <button class="btn btn-sm" onclick="showConfig('${esc(c.id)}','${esc(c.name)}','text')">Config</button>
+                <button class="btn btn-ghost btn-sm" onclick="showConfig('${esc(c.id)}','${esc(c.name)}','qr')">Scan QR</button>
                 <button class="btn btn-ghost btn-sm" onclick="toggleClientMode('${esc(c.id)}')" title="Switch generated .conf between Split-Tunnel (LAN) and Full-Tunnel (0.0.0.0/0)">${c.full_tunnel ? 'Set Split' : 'Set Full'}</button>
                 <button class="btn btn-ghost btn-sm" onclick="prefillForward('${esc(c.id)}')">+ Forward</button>
                 <button class="btn ${c.enabled ? 'btn-warn' : 'btn-ok'} btn-sm" onclick="toggleClient('${esc(c.id)}')">${c.enabled ? 'Disable' : 'Enable'}</button>
@@ -834,12 +872,27 @@
       }
     }
 
-    async function showConfig(id, name) {
+    function setModalTab(tab) {
+      const isQR = tab === 'qr';
+      document.getElementById('mtab-text').classList.toggle('active', !isQR);
+      document.getElementById('mtab-qr').classList.toggle('active', isQR);
+      document.getElementById('modal-panel-text').classList.toggle('hidden', isQR);
+      document.getElementById('modal-panel-qr').classList.toggle('hidden', !isQR);
+    }
+
+    async function showConfig(id, name, initialTab = 'text') {
       try {
-        const conf = await api(`/api/clients/${encodeURIComponent(id)}/config`);
+        const enc = encodeURIComponent(id);
+        const conf = await api(`/api/clients/${enc}/config`);
+        const dlUrl = `/api/clients/${enc}/config?download=1`;
+        const qrUrl = `/api/clients/${enc}/qr?t=${Date.now()}`;
         document.getElementById('modal-title').textContent = `WireGuard Config — ${name}`;
         document.getElementById('modal-conf').textContent = conf;
-        document.getElementById('modal-download').href = `/api/clients/${encodeURIComponent(id)}/config?download=1`;
+        document.getElementById('modal-download').href = dlUrl;
+        document.getElementById('modal-download-2').href = dlUrl;
+        document.getElementById('modal-qr-img').src = qrUrl;
+        document.getElementById('modal-qr-download').href = `/api/clients/${enc}/qr?download=1`;
+        setModalTab(initialTab);
         document.getElementById('modal-bg').style.display = 'flex';
       } catch (e) {
         toast(e.message, true);

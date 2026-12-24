@@ -1,34 +1,35 @@
-# `wg-hub` — Userspace WireGuard L3 LAN + WebUI + Custom Port Forwarding
+# `wg-hub` (`wg-notun-hub`)
 
-A single static Go binary (`CGO_ENABLED=0`) that runs a **WireGuard Layer-3 LAN server without `/dev/net/tun` and without `systemd`** — designed for unprivileged containers (Docker, Podman, `proot` / Altare) with an embedded WebUI (`go:embed`).
+A single, zero-dependency static Go binary (`CGO_ENABLED=0`) that runs a **WireGuard Layer-3 LAN server without `/dev/net/tun` and without `systemd`** — purpose-built for unprivileged containers (Docker, Podman, `proot` / Altare) with an embedded WebUI, QR code config scanning, custom per-client TCP port forwarding, and opt-in full-tunnel egress.
 
-## Features
+> For architecture details, design rationale, API specification, and acceptance criteria, see [PRD.md](PRD.md).
 
-1. **Simple WebUI + Automatic Subnet IPAM**:
-   - Automatically calculates available client IPs for any IPv4 CIDR subnet (`/16`–`/30`), excluding the network address, broadcast address, and server IP.
-   - Create WireGuard client configs **one by one** (auto-assigned or manually selected IP) or in **batch** up to the remaining capacity in the subnet.
-   - View, copy (works over both HTTP and HTTPS), and download `.conf` files in split-tunnel mode (`AllowedIPs = <VPN_SUBNET>`, no DNS/internet hijacking).
-   - Monitor live peer status (Online/Idle, remote endpoint, latest handshake age, RX/TX transfer) and enable, disable, or delete peers without restarting the daemon.
-2. **Per-Client Custom TCP Port Forwarding**:
-   - Forward any custom public TCP port provided by your host/provider (e.g., `26279` → `172.31.255.3:8291` for MikroTik Winbox, SSH `22`, HTTP `80`, HTTPS `443`, RDP `3389`) directly into the userspace WireGuard network via gVisor netstack.
-   - Add, delete, or toggle **Enable / Disable** live without disrupting active WireGuard tunnels.
-   - Optional `--fwd-ports` flag stores your provider's allocated port list as quick-pick chips in the WebUI (while still allowing any custom port `1–65535`).
-3. **True Layer-3 Client-to-Client Connectivity (`ping`, TCP, UDP)**:
-   - Custom in-memory `hairpinTUN` (`golang.zx2c4.com/wireguard` + `gVisor`) routes peer-to-peer packets directly at Layer 3 (decrementing TTL and recomputing IPv4 checksums without SNAT).
-   - `ping` (ICMP), `traceroute`, TCP, and UDP work natively between all VPN clients as well as to the server IP (`172.31.255.1`).
-4. **Opt-In Userspace Full-Tunnel / Egress (`0.0.0.0/0` -> Server Public IP)**:
-   - Disabled by default (`egress.enabled = false`) so existing split-tunnel clients behave identically to Tailscale LAN mode.
-   - Can be enabled via `--egress` / `-egress` / `config.json` or live in WebUI **Settings** to forward TCP, UDP, and UDP DNS (`:53`) through userspace gVisor sockets (with concurrency cap, idle timeout, loopback/link-local/multicast blocking, and automatic fallback when `bind_ip` is NATted by the host).
-   - Per-client **Split-Tunnel (`LAN`) / Full-Tunnel (`0.0.0.0/0` + `DNS`)** config mode toggle in WebUI.
-5. **One-Command Setup, Migration & Clean Uninstall (`setup.sh`)**:
-   - Automatically imports existing `/opt/vpn/config.json` and `client-*.conf` keys into `/opt/vpn/state.json` when upgrading from an earlier setup.
-   - Includes a clean `--uninstall` option (plus `--keep-data` to preserve configs/keys).
+---
+
+## Key Features
+
+- **No `/dev/net/tun`, No `iptables`, No `systemd` Required:** Runs completely in userspace (`CapEff: 0`) using `golang.zx2c4.com/wireguard` + embedded `gVisor` (~14 MB RSS).
+- **True Layer-3 Peer-to-Peer Connectivity:** Direct userspace L3 hairpin routing preserves real client source IPs (no SNAT), so **`ping` (ICMP), `traceroute`, TCP, and UDP** work natively between all VPN clients and to the server virtual IP (`172.31.255.1`).
+- **Embedded WebUI + Automatic Subnet IPAM:**
+  - Automatically calculates usable client IPs for any IPv4 CIDR subnet (`/16`–`/30`), excluding network, broadcast, and server IPs.
+  - Create **single** (auto or custom IP) or **batch** client configs up to the remaining subnet capacity with zero-downtime incremental peer updates (never resets handshakes of other active clients).
+  - **Scan QR Code** directly into the official WireGuard Android/iOS app (server-rendered PNG, zero external CDN), **Copy Config** (works over both HTTP and HTTPS), or **Download `.conf`**.
+  - Live peer telemetry: Online/Idle status, endpoint, latest handshake age, and RX/TX byte counters.
+- **Per-Client Custom TCP Port Forwarding:**
+  - Expose services on any VPN client (e.g., MikroTik Winbox `172.31.255.3:8291`, SSH `22`, HTTP `80`, HTTPS `443`, RDP `3389`) via custom public ports allocated by your provider.
+  - Toggle **Enable / Disable** live from the WebUI or CLI (`/opt/vpn/wg-fwd.sock`) without restarting WireGuard.
+  - Optional `--fwd-ports` flag displays your provider's port pool as quick-pick chips in the WebUI.
+- **Opt-In Full-Tunnel Egress (`0.0.0.0/0`):**
+  - Disabled by default (`egress.enabled = false`) for Tailscale-like split-tunnel LAN behavior.
+  - Enable via `--egress` or live in WebUI **Settings**, then toggle individual clients between **Split-Tunnel (`LAN`)** and **Full-Tunnel (`0.0.0.0/0` + `DNS`)** to route internet TCP, UDP, and DNS (`:53`) through the server's outbound IPv4 address.
+- **One-Command Setup & Clean Uninstall (`setup.sh`):**
+  - Automatically migrates existing `/opt/vpn/config.json` and `client-*.conf` files if upgrading, installs standalone lifecycle scripts, and provides `--uninstall` / `--keep-data`.
 
 ---
 
 ## Quick Start (`setup.sh`)
 
-### Option A — Clone & Build Directly on the Server
+### Option A — Clone & Build on the Server
 
 ```bash
 git clone https://github.com/RahadyanRizqy/wg-notun-hub.git
@@ -37,50 +38,74 @@ chmod +x setup.sh
 
 ./setup.sh \
   --subnet 172.31.255.0/24 \
-  --wg-port 26276 \
-  --web-port 26280 \
+  --wg-port 28503 \
+  --web-port 28504 \
   --web-user admin \
   --web-pass 'ChangeThisStrongPassword123!' \
-  --public-ip 172.241.7.165 \
+  --public-ip 142.0.198.228 \
   --fwd-ports 26279,26281
 ```
 
-> If `go` is not installed on the server, `setup.sh` automatically downloads a temporary Go toolchain into `/tmp`, compiles the static `/usr/local/bin/wg-hub` binary, and cleans up `/tmp` afterward.
+Add `--egress` if you also want opt-in full-tunnel (`0.0.0.0/0`) internet egress enabled out of the box.
 
-### Option B — Cross-Compile Locally (Faster Deploy)
+> If `go` is not installed on the server, `setup.sh` automatically downloads a temporary Go toolchain to `/tmp`, compiles the static `/usr/local/bin/wg-hub` binary, and removes `/tmp` afterward.
+
+### Option B — Cross-Compile Locally (Instant Server Deploy)
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o wg-hub-linux-amd64 .
 ```
 
-Copy `setup.sh` and `wg-hub-linux-amd64` to the server and run `./setup.sh ...` — it automatically detects and installs the prebuilt binary without requiring Go on the server.
+Place `wg-hub-linux-amd64` next to `setup.sh` on the server and run `./setup.sh ...` — it automatically installs the prebuilt binary without needing Go on the server.
 
-### `setup.sh` Options
+### Updating an Existing Installation
+
+```bash
+cd wg-notun-hub && git pull && ./setup.sh
+```
+
+Existing clients, keys, forward rules, and WebUI credentials in `/opt/vpn/` are preserved automatically.
+
+---
+
+## `setup.sh` Options
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--subnet <CIDR>` | `172.31.255.0/24` | WireGuard IPv4 LAN subnet (`/16`–`/30`). |
-| `--server-ip <IP>` | First usable host | Server virtual IP inside the subnet (e.g. `172.31.255.1`). |
+| `--server-ip <IP>` | First usable host | Server virtual IP inside the subnet (e.g., `172.31.255.1`). |
 | `--wg-port <PORT>` | `26276` | WireGuard UDP listen port. |
 | `--web-port <PORT>` | `8080` | WebUI HTTP TCP port (`0` to disable WebUI). |
 | `--web-user <USER>` | `admin` | WebUI HTTP Basic Auth username. |
 | `--web-pass <PASS>` | Auto-generated | WebUI HTTP Basic Auth password (saved in `/opt/vpn/wg-hub.env`). |
-| `--public-ip <IP>` | Auto-detected | Public IP/hostname used in generated client `.conf` files. |
-| `--fwd-ports <PORTS>` | *(empty)* | Optional preset provider ports shown as quick-pick chips in WebUI (e.g. `26279,26281` or `26279-26285`). |
+| `--public-ip <IP>` | Auto-detected | Public IP/hostname written into generated client `.conf` files. |
+| `--fwd-ports <PORTS>` | *(empty)* | Optional preset provider ports shown as quick-pick chips in WebUI (e.g., `26279,26281` or `26279-26285`). |
 | `--egress` | `false` | Enable opt-in userspace full-tunnel egress (`0.0.0.0/0` TCP/UDP/DNS via server outbound IP). |
-| `--egress-bind-ip <IP>` | *(auto)* | Optional IPv4 address for outbound egress sockets (auto-falls back in NAT containers). |
+| `--egress-bind-ip <IP>` | *(auto)* | Optional outbound IPv4 bind address (auto-falls back in NAT containers). |
 | `--egress-dns <DNS>` | `1.1.1.1, 8.8.8.8` | DNS servers added to full-tunnel client `.conf` files. |
 | `--work-dir <DIR>` | `/opt/vpn` | Directory for state, configs, logs, and helper scripts. |
 | `--binary <PATH>` | *(auto)* | Install from a specific prebuilt binary path. |
 | `--skip-build` | `false` | Reuse existing `/usr/local/bin/wg-hub`. |
 | `--uninstall` | `false` | Stop `wg-hub` and cleanly remove `/usr/local/bin/wg-hub` and `WORK_DIR`. |
-| `--keep-data` | `false` | Combined with `--uninstall`: keep `state.json`, `config.json`, `keys.env`, and `*.conf`. |
+| `--keep-data` | `false` | With `--uninstall`: keep `state.json`, `config.json`, `keys.env`, and `*.conf`. |
+
+---
+
+## WebUI & API Highlights
+
+After setup finishes, open `http://<PUBLIC_IP>:<WEBUI_PORT>` and sign in with the credentials printed by `setup.sh` (also stored in `/opt/vpn/wg-hub.env`):
+
+- **Create Clients:** Switch between **Single Client** and **Batch (Multiple IPs)**, pick **Split-Tunnel (LAN only)** or **Full-Tunnel (`0.0.0.0/0` Egress)**, and immediately view/copy `.conf` or switch to the **Scan QR** tab.
+- **Scan QR on Mobile:** Click **Scan QR** on any client row → open WireGuard on Android/iOS → **+** → **Scan from QR code** (or download the `.png` image).
+- **Port Forwarding:** Click **+ Forward** on a client row, choose a custom public port (or click a provider port chip) and target port (e.g., `8291` Winbox, `22` SSH), and toggle **Enable / Disable** anytime.
+- **Settings:** Edit the public endpoint, provider port chips, and toggle global **Full-Tunnel Egress** live without restarting the daemon.
+
+Key REST endpoints (all protected by HTTP Basic Auth):
+`GET /api/overview`, `POST /api/settings`, `POST /api/clients`, `GET /api/clients/{id}/config`, `GET /api/clients/{id}/qr`, `POST /api/clients/{id}/mode`, `POST /api/clients/{id}/toggle`, `DELETE /api/clients/{id}`, `POST /api/forwards`, `POST /api/forwards/{id}/toggle`, `DELETE /api/forwards/{id}`.
 
 ---
 
 ## Service Management (`/opt/vpn/`)
-
-Because container/proot environments often lack `systemd`, `setup.sh` creates standalone lifecycle scripts inside `/opt/vpn/`:
 
 ```bash
 # Start wg-hub (WireGuard + WebUI + enabled port forwards)
@@ -109,22 +134,25 @@ tail -f /opt/vpn/wg-hub.log
 ./setup.sh --uninstall --keep-data
 ```
 
-## Running Automated Tests
+---
+
+## Automated Tests
 
 ```bash
 go test -v -count=1 ./...
 ```
 
 The end-to-end test suite verifies:
-- HTTP Basic Auth (`401` without credentials, `200` with credentials)
-- Subnet IPAM capacity, single & batch client creation, subnet exhaustion rejection, and IP release on client deletion
-- Client ↔ Server ICMP `ping` and local `172.31.255.1` → `127.0.0.1` TCP forwarding
-- Bidirectional Client ↔ Client ICMP `ping` and TCP (preserving real source IP without SNAT)
-- Dynamic per-client TCP port forwarding (`enable` reaches `172.31.255.3:8291` without VPN; `disable` immediately refuses new connections)
-- Opt-in userspace egress (`0.0.0.0/0` blocked by default; TCP & UDP/DNS work when enabled while peer-to-peer hairpin `ping` continues working)
+- HTTP Basic Auth (`401` without credentials, `200` with credentials on `/api/overview` and `/api/clients/{id}/qr`)
+- Subnet IPAM capacity, single & batch client creation, subnet exhaustion rejection, and IP release on deletion
+- `.conf` generation (split-tunnel & full-tunnel) and PNG QR code rendering
+- Client ↔ Server ICMP `ping` and `172.31.255.1` → `127.0.0.1` local TCP forwarding
+- Bidirectional Client ↔ Client ICMP `ping` and TCP preserving real source IPs (no SNAT)
+- Dynamic per-client TCP port forwarding (`enable` reaches `172.31.255.3:8291` without VPN; `disable` refuses connections)
+- Opt-in userspace egress (`0.0.0.0/0` blocked by default; TCP & UDP/DNS work when enabled while peer-to-peer `ping` continues working)
 
-## Sandbox Egress Limitations & Notes
+## Sandbox Notes & Limitations
 
-- **ICMP to the internet (`ping 1.1.1.1`):** Unprivileged containers (`CapEff: 0`) cannot open raw ICMP sockets to the internet; external ICMP is dropped intentionally while TCP, UDP, DNS (`:53`), and LAN `ping` (`172.31.255.0/24`) work normally.
-- **NAT & Concurrency Limits:** Outbound egress sessions are capped (`-egress-max-conns`, default `512`) with idle timeouts (`15s` for DNS, `60s` for general TCP/UDP) to protect container memory and provider conntrack/NAT port limits.
-- **Acceptable Use:** Always respect your VPS/sandbox provider's ToS and abuse policies when enabling full-tunnel egress; keep WebUI authentication strong and avoid exposing unauthenticated proxies.
+- **External ICMP (`ping 1.1.1.1`):** Unprivileged containers (`CapEff: 0`) cannot open raw ICMP sockets to the internet; external ICMP is intentionally dropped while external TCP, UDP, DNS (`:53`), and all WireGuard LAN `ping` (`172.31.255.0/24`) work normally.
+- **NAT & Concurrency Limits:** Outbound egress sessions are bounded (`-egress-max-conns`, default `512`) with idle timeouts (`15s` DNS, `60s` TCP/UDP) to protect sandbox memory and provider conntrack limits.
+- **Security:** Keep HTTP Basic Auth enabled when exposing the WebUI publicly, put it behind a TLS reverse proxy if used over untrusted networks, and disable temporary public port forwards (e.g., Winbox `8291`) when no longer needed.

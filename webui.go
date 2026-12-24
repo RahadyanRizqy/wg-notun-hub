@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"strings"
+
+	qrcode "github.com/skip2/go-qrcode"
 )
 
 //go:embed web/index.html
@@ -309,6 +311,31 @@ func (a *HubApp) handleClientItem(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 		}
 		_, _ = w.Write([]byte(conf))
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "qr" {
+		if r.Method != http.MethodGet {
+			writeAPIError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		filename, conf, err := a.store.RenderClientConf(id)
+		if err != nil {
+			writeAPIError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		pngBytes, err := qrcode.Encode(conf, qrcode.Medium, 300)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to generate QR code: "+err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.URL.Query().Get("download") == "1" {
+			pngName := strings.TrimSuffix(filename, ".conf") + "-qr.png"
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, pngName))
+		}
+		_, _ = w.Write(pngBytes)
 		return
 	}
 

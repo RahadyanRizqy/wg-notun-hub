@@ -224,6 +224,23 @@ func TestFullWorkflowWebUIIPAMClientPingAndPortForward(t *testing.T) {
 		t.Fatalf("unexpected generated client conf:\n%s", confText)
 	}
 
+	// Verify QR code endpoint requires auth and returns valid PNG image
+	resp = doReq("GET", "/api/clients/"+laptop.ID+"/qr", nil, false)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on QR without auth, got %d", resp.StatusCode)
+	}
+	resp = doReq("GET", "/api/clients/"+laptop.ID+"/qr", nil, true)
+	qrBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("unexpected QR response: status=%d content-type=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	if len(qrBytes) < 100 || !bytes.HasPrefix(qrBytes, pngMagic) {
+		t.Fatalf("invalid PNG QR payload: len=%d", len(qrBytes))
+	}
+
 	// 5) Bring up 2 real WireGuard clients (laptop=.2, mikrotik=.3) and test L3 peer-to-peer PING + TCP!
 	_, c1Net := startTestClient(t, laptop.IP, laptop.PrivateKey, snap.Server.PublicKey, wgPort, snap.Server.Subnet)
 	_, c2Net := startTestClient(t, mikrotik.IP, mikrotik.PrivateKey, snap.Server.PublicKey, wgPort, snap.Server.Subnet)
