@@ -34,6 +34,9 @@ WEBUI_USER="${WEBUI_USER:-admin}"
 WEBUI_PASS="${WEBUI_PASS:-}"
 PUBLIC_IP="${PUBLIC_IP:-${SERVER_IP:-}}"
 FORWARD_PORTS="${FORWARD_PORTS:-}"
+EGRESS_ENABLED="${EGRESS_ENABLED:-0}"
+EGRESS_BIND_IP="${EGRESS_BIND_IP:-}"
+EGRESS_DNS="${EGRESS_DNS:-}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 DO_UNINSTALL="${DO_UNINSTALL:-0}"
 KEEP_DATA="${KEEP_DATA:-0}"
@@ -56,6 +59,9 @@ Options:
   --web-pass <PASS>      WebUI Basic Auth password (default: auto-generated)
   --public-ip <IP>       Public IP/hostname for client configs (default: auto-detect)
   --fwd-ports <PORTS>    Preset provider ports for forwarding, e.g. 26279,26280
+  --egress               Enable opt-in full-tunnel egress (0.0.0.0/0 -> server public IP)
+  --egress-bind-ip <IP>  Optional outbound IPv4 bind address (auto-fallback in NAT)
+  --egress-dns <DNS>     DNS servers for full-tunnel client configs (default: 1.1.1.1, 8.8.8.8)
   --work-dir <DIR>       Data/config directory (default: /opt/vpn)
   --binary <PATH>        Install from prebuilt wg-hub binary instead of compiling
   --skip-build           Reuse existing /usr/local/bin/wg-hub binary
@@ -73,9 +79,12 @@ while [[ $# -gt 0 ]]; do
     --web-port)   WEBUI_PORT="$2"; shift 2 ;;
     --web-user)   WEBUI_USER="$2"; shift 2 ;;
     --web-pass)   WEBUI_PASS="$2"; shift 2 ;;
-    --public-ip)  PUBLIC_IP="$2"; shift 2 ;;
-    --fwd-ports)  FORWARD_PORTS="$2"; shift 2 ;;
-    --work-dir)   WORK_DIR="$2"; shift 2 ;;
+    --public-ip)      PUBLIC_IP="$2"; shift 2 ;;
+    --fwd-ports)      FORWARD_PORTS="$2"; shift 2 ;;
+    --egress)         EGRESS_ENABLED=1; shift ;;
+    --egress-bind-ip) EGRESS_BIND_IP="$2"; shift 2 ;;
+    --egress-dns)     EGRESS_DNS="$2"; shift 2 ;;
+    --work-dir)       WORK_DIR="$2"; shift 2 ;;
     --binary)     PREBUILT_BIN="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --uninstall)  DO_UNINSTALL=1; shift ;;
@@ -283,9 +292,12 @@ main() {
     -subnet "$VPN_SUBNET"
     -port "$VPN_PORT_UDP"
   )
-  [[ -n "$SERVER_WG_IP" ]]  && init_args+=(-server-ip "$SERVER_WG_IP")
-  [[ -n "$PUBLIC_IP" ]]     && init_args+=(-public-ip "$PUBLIC_IP")
-  [[ -n "$FORWARD_PORTS" ]] && init_args+=(-fwd-ports "$FORWARD_PORTS")
+  [[ -n "$SERVER_WG_IP" ]]   && init_args+=(-server-ip "$SERVER_WG_IP")
+  [[ -n "$PUBLIC_IP" ]]      && init_args+=(-public-ip "$PUBLIC_IP")
+  [[ -n "$FORWARD_PORTS" ]]  && init_args+=(-fwd-ports "$FORWARD_PORTS")
+  [[ "$EGRESS_ENABLED" == "1" ]] && init_args+=(-egress)
+  [[ -n "$EGRESS_BIND_IP" ]] && init_args+=(-egress-bind-ip "$EGRESS_BIND_IP")
+  [[ -n "$EGRESS_DNS" ]]     && init_args+=(-egress-dns "$EGRESS_DNS")
 
   log "Initializing / validating WireGuard state..."
   "$BIN_PATH" "${init_args[@]}"
@@ -302,6 +314,9 @@ WEBUI_USER=${WEBUI_USER}
 WEBUI_PASS=${WEBUI_PASS}
 PUBLIC_IP=${PUBLIC_IP}
 FORWARD_PORTS=${FORWARD_PORTS}
+EGRESS_ENABLED=${EGRESS_ENABLED}
+EGRESS_BIND_IP=${EGRESS_BIND_IP}
+EGRESS_DNS=${EGRESS_DNS}
 EOF
   chmod 0600 "${WORK_DIR}/wg-hub.env"
 
@@ -376,6 +391,7 @@ EOF
     echo " WebUI          : disabled (--web-port 0)"
   fi
   echo " Peer-to-Peer   : True L3 Hairpin (client-to-client ping/TCP/UDP enabled)"
+  echo " Egress Mode    : $([[ "$EGRESS_ENABLED" == "1" ]] && echo "ENABLED (opt-in 0.0.0.0/0 -> ${PUBLIC_IP:-default route})" || echo "disabled (split-tunnel LAN default)")"
   echo " Helper Scripts : ${WORK_DIR}/{start,stop,restart,status}.sh"
   echo " Log            : ${WORK_DIR}/wg-hub.log"
   echo "================================================================="

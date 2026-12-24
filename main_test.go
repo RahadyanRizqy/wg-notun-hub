@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -310,4 +311,193 @@ func TestFullWorkflowWebUIIPAMClientPingAndPortForward(t *testing.T) {
 	if store.SubnetStats().AvailableCount != 1 {
 		t.Fatalf("expected 1 available IP after deleting 1 client, got %d", store.SubnetStats().AvailableCount)
 	}
+
+	// 8) Verify local server 172.31.255.1:<port> -> 127.0.0.1:<port> forwarding
+	localSrv, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localSrv.Close()
+	localPort := localSrv.Addr().(*net.TCPAddr).Port
+	go func() {
+		c, err := localSrv.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.WriteString(c, "server-local-ok")
+	}()
+	sc, err := c1Net.Dial("tcp", fmt.Sprintf("172.31.255.1:%d", localPort))
+	if err != nil {
+		t.Fatalf("dial 172.31.255.1:%d: %v", localPort, err)
+	}
+	_ = sc.SetDeadline(time.Now().Add(5 * time.Second))
+	sBody, _ := io.ReadAll(sc)
+	_ = sc.Close()
+	if string(sBody) != "server-local-ok" {
+		t.Fatalf("unexpected 172.31.255.1 response: %q", string(sBody))
+	}
+
+	// 9) Verify peer-to-peer TCP preserves real source IP (NO SNAT)
+	p2pLn, err := c2Net.ListenTCP(&net.TCPAddr{IP: net.ParseIP("172.31.255.3"), Port: 9100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2pLn.Close()
+	seenCh := make(chan string, 1)
+	go func() {
+		c, err := p2pLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		host, _, _ := net.SplitHostPort(c.RemoteAddr().String())
+		seenCh <- host
+		_, _ = io.WriteString(c, "p2p-ok")
+	}()
+	p2pConn, err := c1Net.Dial("tcp", "172.31.255.3:9100")
+	if err != nil {
+		t.Fatalf("p2p TCP dial: %v", err)
+	}
+	_ = p2pConn.SetDeadline(time.Now().Add(5 * time.Second))
+	p2pBody, _ := io.ReadAll(p2pConn)
+	_ = p2pConn.Close()
+	if string(p2pBody) != "p2p-ok" {
+		t.Fatalf("unexpected p2p body: %q", string(p2pBody))
+	}
+	if got := <-seenCh; got != "172.31.255.2" {
+		t.Fatalf("expected peer-to-peer real src IP 172.31.255.2 (no SNAT), got %s", got)
+	}
+
+	// 10) Verify opt-in Egress (0.0.0.0/0): blocked by default, works for TCP & UDP/DNS when enabled!
+	if !isBlockedEgressDestination(netip.MustParseAddr("127.0.0.1")) ||
+		!isBlockedEgressDestination(netip.MustParseAddr("169.254.169.254")) ||
+		!isBlockedEgressDestination(netip.MustParseAddr("224.0.0.1")) {
+		t.Fatal("expected loopback/link-local/multicast to be blocked by egress guardrail")
+	}
+
+	// Find a non-loopback local IPv4 address on this host so gVisor does not drop packets as loopback martians.
+	var nonLoopbackIP string
+	if c, err := net.Dial("udp4", "8.8.8.8:80"); err == nil {
+		nonLoopbackIP = c.LocalAddr().(*net.UDPAddr).IP.String()
+		_ = c.Close()
+	}
+	if nonLoopbackIP == "" || strings.HasPrefix(nonLoopbackIP, "127.") {
+		t.Skip("no non-loopback IPv4 interface available for egress mock servers")
+	}
+
+	// Create a full-tunnel client (.6 is now free) and check its generated .conf
+	resp = doReq("POST", "/api/clients", map[string]any{
+		"name":        "egress-client",
+		"count":       1,
+		"full_tunnel": true,
+	}, true)
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("create egress-client status=%d body=%s", resp.StatusCode, string(b))
+	}
+	resp.Body.Close()
+
+	snap2 := store.Snapshot()
+	egCli := snap2.Clients[len(snap2.Clients)-1]
+	resp = doReq("GET", "/api/clients/"+egCli.ID+"/config", nil, true)
+	egConfBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	egConf := string(egConfBytes)
+	if !strings.Contains(egConf, "AllowedIPs = 0.0.0.0/0") || !strings.Contains(egConf, "DNS = 1.1.1.1, 8.8.8.8") {
+		t.Fatalf("expected full-tunnel AllowedIPs=0.0.0.0/0 and DNS in config:\n%s", egConf)
+	}
+
+	// Spin up TCP + UDP echo servers on nonLoopbackIP to simulate external internet TCP & UDP/DNS targets
+	extTCP, err := net.Listen("tcp", net.JoinHostPort(nonLoopbackIP, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extTCP.Close()
+	extTCPAddr := extTCP.Addr().String()
+	go func() {
+		for {
+			c, err := extTCP.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.WriteString(conn, "egress-tcp-ok")
+			}(c)
+		}
+	}()
+
+	extUDP, err := net.ListenPacket("udp4", net.JoinHostPort(nonLoopbackIP, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extUDP.Close()
+	extUDPAddr := extUDP.LocalAddr().String()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := extUDP.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = extUDP.WriteTo(append([]byte("dns-reply:"), buf[:n]...), addr)
+		}
+	}()
+
+	// Bring up full-tunnel WireGuard client (AllowedIPs = 0.0.0.0/0)
+	_, egNet := startTestClient(t, egCli.IP, egCli.PrivateKey, snap2.Server.PublicKey, wgPort, "0.0.0.0/0")
+	sendPing(t, egNet, "172.31.255.1", 0x3001)
+
+	// 10a) With egress disabled (default), TCP dial to external target must FAIL (blocked/timeout)!
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	cFail, err := egNet.DialContext(dialCtx, "tcp", extTCPAddr)
+	dialCancel()
+	if err == nil {
+		_ = cFail.Close()
+		t.Fatalf("expected egress TCP dial to fail when egress.enabled=false")
+	}
+
+	// 10b) Enable egress live via WebUI Settings API
+	resp = doReq("POST", "/api/settings", map[string]any{
+		"egress_enabled": true,
+		"egress_bind_ip": "142.0.198.228", // verifies safe fallback when non-local NAT IP is configured
+	}, true)
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("enable egress status=%d body=%s", resp.StatusCode, string(b))
+	}
+	resp.Body.Close()
+
+	// 10c) TCP egress now succeeds!
+	egTCPConn, err := egNet.Dial("tcp", extTCPAddr)
+	if err != nil {
+		t.Fatalf("egress TCP dial failed: %v", err)
+	}
+	_ = egTCPConn.SetDeadline(time.Now().Add(5 * time.Second))
+	egTCPBody, err := io.ReadAll(egTCPConn)
+	_ = egTCPConn.Close()
+	if err != nil || string(egTCPBody) != "egress-tcp-ok" {
+		t.Fatalf("unexpected egress TCP response: body=%q err=%v", string(egTCPBody), err)
+	}
+
+	// 10d) UDP (DNS-style) egress now succeeds!
+	egUDPConn, err := egNet.Dial("udp", extUDPAddr)
+	if err != nil {
+		t.Fatalf("egress UDP dial failed: %v", err)
+	}
+	_ = egUDPConn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := egUDPConn.Write([]byte("query-example")); err != nil {
+		t.Fatalf("egress UDP write: %v", err)
+	}
+	uBuf := make([]byte, 128)
+	uN, err := egUDPConn.Read(uBuf)
+	_ = egUDPConn.Close()
+	if err != nil || string(uBuf[:uN]) != "dns-reply:query-example" {
+		t.Fatalf("unexpected egress UDP response: body=%q err=%v", string(uBuf[:uN]), err)
+	}
+
+	// 10e) Hairpin ping still works with egress enabled!
+	sendPing(t, egNet, "172.31.255.2", 0x3002)
+	sendPing(t, c1Net, egCli.IP, 0x3003)
 }

@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -56,6 +57,7 @@ type ParsedConfig struct {
 	ListenPort int
 	MTU        int
 	Peers      []ParsedPeer
+	Egress     EgressConfig
 }
 
 type ParsedPeer struct {
@@ -115,6 +117,74 @@ type hairpinTUN struct {
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	verbose   bool
+
+	// Opt-in userspace egress (0.0.0.0/0 -> host outbound IPv4)
+	egressEnabled     atomic.Bool
+	egressMu          sync.RWMutex
+	egressBindIP      net.IP
+	egressIdleTimeout time.Duration
+	egressSem         chan struct{}
+	egressActive      atomic.Int64
+}
+
+func resolveLocalBindIP(bindIPStr string) net.IP {
+	bindIPStr = strings.TrimSpace(bindIPStr)
+	if bindIPStr == "" {
+		return nil
+	}
+	ip := net.ParseIP(bindIPStr)
+	if ip == nil {
+		log.Printf("[egress] invalid bind_ip %q; using automatic default route", bindIPStr)
+		return nil
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err == nil {
+		for _, a := range addrs {
+			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP.Equal(ip) {
+				log.Printf("[egress] binding outbound sockets explicitly to local interface IP %s", ip)
+				return ip
+			}
+		}
+	}
+	log.Printf("[egress] bind_ip %s is not assigned to a local container interface (NAT host); using automatic default route", ip)
+	return nil
+}
+
+func isBlockedEgressDestination(dst netip.Addr) bool {
+	if !dst.IsValid() || !dst.Is4() {
+		return true
+	}
+	if dst.IsUnspecified() || dst.IsLoopback() || dst.IsMulticast() || dst == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return true
+	}
+	if dst.IsLinkLocalUnicast() || dst.IsLinkLocalMulticast() {
+		return true
+	}
+	return false
+}
+
+func (h *hairpinTUN) ConfigureEgress(cfg EgressConfig) {
+	h.egressEnabled.Store(cfg.Enabled)
+	h.egressMu.Lock()
+	h.egressBindIP = resolveLocalBindIP(cfg.BindIP)
+	idle := cfg.IdleTimeoutSec
+	if idle <= 0 {
+		idle = 60
+	}
+	h.egressIdleTimeout = time.Duration(idle) * time.Second
+	h.egressMu.Unlock()
+	log.Printf("[egress] configured: enabled=%v bind_ip=%q max_conns=%d idle=%ds",
+		cfg.Enabled, cfg.BindIP, cap(h.egressSem), idle)
+}
+
+func (h *hairpinTUN) getEgressDialConfig() (net.IP, time.Duration) {
+	h.egressMu.RLock()
+	defer h.egressMu.RUnlock()
+	return h.egressBindIP, h.egressIdleTimeout
+}
+
+func (h *hairpinTUN) EgressActiveConns() int64 {
+	return h.egressActive.Load()
 }
 
 func broadcastIPv4(pfx netip.Prefix) netip.Addr {
@@ -188,55 +258,262 @@ func newHairpinTUN(cfg *ParsedConfig, verbose bool) (*hairpinTUN, error) {
 		routes = append(routes, tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: nicID})
 	}
 	s.SetRouteTable(routes)
+	if gErr := s.SetPromiscuousMode(nicID, true); gErr != nil {
+		cancel()
+		return nil, fmt.Errorf("enable promiscuous mode: %s", gErr)
+	}
+	if gErr := s.SetSpoofing(nicID, true); gErr != nil {
+		cancel()
+		return nil, fmt.Errorf("enable spoofing: %s", gErr)
+	}
 
-	// Forward TCP connections targeting the server's WireGuard IP to local 127.0.0.1:<port>.
+	maxConns := cfg.Egress.MaxConns
+	if maxConns <= 0 {
+		maxConns = 512
+	}
+	idleSec := cfg.Egress.IdleTimeoutSec
+	if idleSec <= 0 {
+		idleSec = 60
+	}
+
+	h := &hairpinTUN{
+		name:              cfg.Tag,
+		mtu:               cfg.MTU,
+		serverV4:          cfg.ServerIPv4,
+		lanV4:             cfg.LANv4,
+		bcastV4:           broadcastIPv4(cfg.LANv4),
+		serverV6:          cfg.ServerIPv6,
+		lanV6:             cfg.LANv6,
+		stack:             s,
+		linkEP:            linkEP,
+		outbound:          make(chan []byte, 4096),
+		events:            make(chan tun.Event, 4),
+		ctx:               ctx,
+		cancel:            cancel,
+		verbose:           verbose,
+		egressIdleTimeout: time.Duration(idleSec) * time.Second,
+		egressSem:         make(chan struct{}, maxConns),
+	}
+	h.ConfigureEgress(cfg.Egress)
+
+	// Forward TCP connections:
+	// - dst == serverIP (e.g. 172.31.255.1) -> local 127.0.0.1:<port>
+	// - dst outside LAN (when egress enabled) -> host outbound TCP to dst:<port>
 	tcpFwd := tcp.NewForwarder(s, 0, 1024, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
+		dstIP, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
+		if !ok {
+			r.Complete(true)
+			return
+		}
+		isServerLocal := (h.serverV4.IsValid() && dstIP == h.serverV4) || (h.serverV6.IsValid() && dstIP == h.serverV6)
+		if !isServerLocal {
+			if !h.egressEnabled.Load() || isBlockedEgressDestination(dstIP) {
+				r.Complete(true)
+				return
+			}
+			select {
+			case h.egressSem <- struct{}{}:
+			default:
+				r.Complete(true)
+				return
+			}
+		}
 		var wq waiter.Queue
 		ep, gErr := r.CreateEndpoint(&wq)
 		if gErr != nil {
+			if !isServerLocal {
+				<-h.egressSem
+			}
 			r.Complete(true)
 			return
 		}
 		r.Complete(false)
 		clientConn := gonet.NewTCPConn(&wq, ep)
-		go proxyLocalTCP(clientConn, id.LocalPort)
+		if isServerLocal {
+			go proxyLocalTCP(clientConn, id.LocalPort)
+		} else {
+			target := net.JoinHostPort(dstIP.String(), strconv.Itoa(int(id.LocalPort)))
+			go h.proxyEgressTCP(clientConn, target)
+		}
 	})
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
-	// Forward UDP datagrams targeting the server's WireGuard IP to local 127.0.0.1:<port>.
+	// Forward UDP datagrams:
+	// - dst == serverIP -> local 127.0.0.1:<port>
+	// - dst outside LAN (when egress enabled, incl. DNS :53) -> host outbound UDP to dst:<port>
 	udpFwd := udp.NewForwarder(s, func(r *udp.ForwarderRequest) {
 		id := r.ID()
+		dstIP, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
+		if !ok {
+			return
+		}
+		isServerLocal := (h.serverV4.IsValid() && dstIP == h.serverV4) || (h.serverV6.IsValid() && dstIP == h.serverV6)
+		if !isServerLocal {
+			if !h.egressEnabled.Load() || isBlockedEgressDestination(dstIP) {
+				return
+			}
+			select {
+			case h.egressSem <- struct{}{}:
+			default:
+				return
+			}
+		}
 		var wq waiter.Queue
 		ep, gErr := r.CreateEndpoint(&wq)
 		if gErr != nil {
+			if !isServerLocal {
+				<-h.egressSem
+			}
 			return
 		}
 		clientConn := gonet.NewUDPConn(&wq, ep)
-		go proxyLocalUDP(clientConn, id.LocalPort)
+		if isServerLocal {
+			go proxyLocalUDP(clientConn, id.LocalPort)
+		} else {
+			target := net.JoinHostPort(dstIP.String(), strconv.Itoa(int(id.LocalPort)))
+			go h.proxyEgressUDP(clientConn, target, id.LocalPort == 53)
+		}
 	})
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
-
-	h := &hairpinTUN{
-		name:     cfg.Tag,
-		mtu:      cfg.MTU,
-		serverV4: cfg.ServerIPv4,
-		lanV4:    cfg.LANv4,
-		bcastV4:  broadcastIPv4(cfg.LANv4),
-		serverV6: cfg.ServerIPv6,
-		lanV6:    cfg.LANv6,
-		stack:    s,
-		linkEP:   linkEP,
-		outbound: make(chan []byte, 4096),
-		events:   make(chan tun.Event, 4),
-		ctx:      ctx,
-		cancel:   cancel,
-		verbose:  verbose,
-	}
 
 	go h.pumpStackOutbound()
 	h.events <- tun.EventUp
 	return h, nil
+}
+
+func (h *hairpinTUN) proxyEgressTCP(src net.Conn, target string) {
+	h.egressActive.Add(1)
+	defer func() {
+		h.egressActive.Add(-1)
+		<-h.egressSem
+		_ = src.Close()
+	}()
+
+	bindIP, idleTimeout := h.getEgressDialConfig()
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	if bindIP != nil {
+		dialer.LocalAddr = &net.TCPAddr{IP: bindIP}
+	}
+	dst, err := dialer.DialContext(h.ctx, "tcp", target)
+	if err != nil {
+		if h.verbose {
+			log.Printf("[egress] TCP dial %s failed: %v", target, err)
+		}
+		return
+	}
+	defer dst.Close()
+
+	if idleTimeout <= 0 {
+		idleTimeout = 60 * time.Second
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 32*1024)
+		for {
+			_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
+			n, err := src.Read(buf)
+			if n > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+				if _, wErr := dst.Write(buf[:n]); wErr != nil {
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+		if tc, ok := dst.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 32*1024)
+		for {
+			_ = dst.SetReadDeadline(time.Now().Add(idleTimeout))
+			n, err := dst.Read(buf)
+			if n > 0 {
+				_ = src.SetWriteDeadline(time.Now().Add(idleTimeout))
+				if _, wErr := src.Write(buf[:n]); wErr != nil {
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+		if tc, ok := src.(*gonet.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	wg.Wait()
+}
+
+func (h *hairpinTUN) proxyEgressUDP(src net.Conn, target string, isDNS bool) {
+	h.egressActive.Add(1)
+	defer func() {
+		h.egressActive.Add(-1)
+		<-h.egressSem
+		_ = src.Close()
+	}()
+
+	bindIP, idleTimeout := h.getEgressDialConfig()
+	if isDNS {
+		idleTimeout = 15 * time.Second
+	} else if idleTimeout <= 0 {
+		idleTimeout = 60 * time.Second
+	}
+
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	if bindIP != nil {
+		dialer.LocalAddr = &net.UDPAddr{IP: bindIP}
+	}
+	dst, err := dialer.DialContext(h.ctx, "udp", target)
+	if err != nil {
+		if h.verbose {
+			log.Printf("[egress] UDP dial %s failed: %v", target, err)
+		}
+		return
+	}
+	defer dst.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 65535)
+		for {
+			_ = dst.SetReadDeadline(time.Now().Add(idleTimeout))
+			n, err := dst.Read(buf)
+			if err != nil {
+				return
+			}
+			if _, err := src.Write(buf[:n]); err != nil {
+				return
+			}
+			if isDNS {
+				return
+			}
+		}
+	}()
+
+	buf := make([]byte, 65535)
+	for {
+		_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
+		n, err := src.Read(buf)
+		if err != nil {
+			break
+		}
+		if _, err := dst.Write(buf[:n]); err != nil {
+			break
+		}
+		if isDNS {
+			break
+		}
+	}
+	<-done
 }
 
 func proxyLocalTCP(src net.Conn, port uint16) {
@@ -469,6 +746,19 @@ func (h *hairpinTUN) handleIPv4(pkt []byte) {
 			log.Printf("[hairpin] IPv4 proto=%d %s -> %s len=%d ttl=%d", fwd[9], src, dst, len(fwd), fwd[8])
 		}
 		h.enqueueOutbound(fwd)
+		return
+	}
+
+	// 3) Opt-in userspace egress (0.0.0.0/0): only TCP (6) and UDP (17) to non-blocked destinations.
+	if h.egressEnabled.Load() && !isBlockedEgressDestination(dst) {
+		proto := pkt[9]
+		if proto == 6 || proto == 17 {
+			pb := stack.NewPacketBuffer(stack.PacketBufferOptions{
+				Payload: buffer.MakeWithData(pkt),
+			})
+			h.linkEP.InjectInbound(ipv4.ProtocolNumber, pb)
+			pb.DecRef()
+		}
 	}
 }
 
@@ -735,6 +1025,8 @@ type HubApp struct {
 	applyMu       sync.Mutex
 }
 
+// ApplyPeers incrementally syncs peers to wireguard-go without resetting
+// existing active peer handshakes (only removes peers no longer enabled).
 func (a *HubApp) ApplyPeers() error {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
@@ -742,7 +1034,44 @@ func (a *HubApp) ApplyPeers() error {
 	if err != nil {
 		return err
 	}
-	return a.dev.IpcSet(cfg.buildIPC(true))
+	desired := make(map[string]ParsedPeer, len(cfg.Peers))
+	for _, p := range cfg.Peers {
+		desired[p.PublicHex] = p
+	}
+	existing := make(map[string]bool)
+	if ipcText, err := a.dev.IpcGet(); err == nil {
+		for _, line := range strings.Split(ipcText, "\n") {
+			if k, v, ok := strings.Cut(line, "="); ok && k == "public_key" {
+				existing[v] = true
+			}
+		}
+	}
+	var b strings.Builder
+	for pubHex := range existing {
+		if _, keep := desired[pubHex]; !keep {
+			fmt.Fprintf(&b, "public_key=%s\nremove=true\n", pubHex)
+		}
+	}
+	for _, p := range cfg.Peers {
+		fmt.Fprintf(&b, "public_key=%s\n", p.PublicHex)
+		if p.PSKHex != "" {
+			fmt.Fprintf(&b, "preshared_key=%s\n", p.PSKHex)
+		}
+		if p.Endpoint != "" {
+			fmt.Fprintf(&b, "endpoint=%s\n", p.Endpoint)
+		}
+		b.WriteString("replace_allowed_ips=true\n")
+		for _, aip := range p.AllowedIPs {
+			fmt.Fprintf(&b, "allowed_ip=%s\n", aip.String())
+		}
+		if p.Keepalive > 0 {
+			fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", p.Keepalive)
+		}
+	}
+	if b.Len() == 0 {
+		return nil
+	}
+	return a.dev.IpcSet(b.String())
 }
 
 func (a *HubApp) SyncForwardsFromState() {
@@ -1049,6 +1378,10 @@ func main() {
 	initPort := flag.Int("port", 26276, "Initial WireGuard UDP listen port")
 	initPublicIP := flag.String("public-ip", envOrDefault("PUBLIC_IP", ""), "Server public IP for generated client configs")
 	initFwdPorts := flag.String("fwd-ports", envOrDefault("FORWARD_PORTS", ""), "Comma-separated provider ports available for forwarding (e.g. 26279,26280)")
+	egressFlag := flag.Bool("egress", false, "Enable opt-in userspace egress (0.0.0.0/0 full-tunnel TCP/UDP/DNS)")
+	egressBindIP := flag.String("egress-bind-ip", envOrDefault("EGRESS_BIND_IP", ""), "Optional outbound IPv4 bind address for egress (auto-fallback in NAT containers)")
+	egressMaxConns := flag.Int("egress-max-conns", 512, "Max concurrent egress TCP/UDP sessions")
+	egressDNS := flag.String("egress-dns", envOrDefault("EGRESS_DNS", ""), "DNS servers written to full-tunnel client configs (default: 1.1.1.1, 8.8.8.8)")
 
 	fwdEnable := flag.String("fwd-enable", "", "Enable TCP forward: <listen_addr>=<target_addr>")
 	fwdDisable := flag.String("fwd-disable", "", "Disable TCP forward: <listen_addr>")
@@ -1057,6 +1390,22 @@ func main() {
 	statusOnly := flag.Bool("status", false, "Query live peer status via UAPI socket and exit")
 	verbose := flag.Bool("v", false, "Enable verbose WireGuard and hairpin routing logs")
 	flag.Parse()
+
+	egressFlagSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "egress" {
+			egressFlagSet = true
+		}
+	})
+	if !egressFlagSet {
+		if ev := strings.ToLower(strings.TrimSpace(os.Getenv("EGRESS_ENABLED"))); ev == "1" || ev == "true" {
+			*egressFlag = true
+			egressFlagSet = true
+		} else if ev == "0" || ev == "false" {
+			*egressFlag = false
+			egressFlagSet = true
+		}
+	}
 
 	if *fwdEnable != "" {
 		listenAddr, targetAddr, ok := strings.Cut(*fwdEnable, "=")
@@ -1095,6 +1444,11 @@ func main() {
 		ListenPort:            *initPort,
 		PublicIP:              *initPublicIP,
 		AvailableForwardPorts: parsePortList(*initFwdPorts),
+		EgressSet:             egressFlagSet,
+		EgressEnabled:         *egressFlag,
+		EgressBindIP:          *egressBindIP,
+		EgressMaxConns:        *egressMaxConns,
+		EgressDNS:             *egressDNS,
 	})
 	if err != nil {
 		log.Fatalf("state/config error: %v", err)
@@ -1105,8 +1459,8 @@ func main() {
 	}
 	if *initOnly || *checkOnly {
 		stats := store.SubnetStats()
-		fmt.Printf("OK: tag=%s server=%s subnet=%s port=%d mtu=%d clients=%d/%d\n",
-			cfg.Tag, cfg.ServerIPv4, stats.Subnet, cfg.ListenPort, cfg.MTU, stats.UsedCount, stats.TotalUsable)
+		fmt.Printf("OK: tag=%s server=%s subnet=%s port=%d mtu=%d clients=%d/%d egress=%v\n",
+			cfg.Tag, cfg.ServerIPv4, stats.Subnet, cfg.ListenPort, cfg.MTU, stats.UsedCount, stats.TotalUsable, cfg.Egress.Enabled)
 		return
 	}
 
@@ -1199,6 +1553,7 @@ func main() {
 				continue
 			}
 			app.store = reloaded
+			app.tunDev.ConfigureEgress(reloaded.Snapshot().Server.Egress)
 			if err := app.ApplyPeers(); err != nil {
 				log.Printf("reload ApplyPeers failed: %v", err)
 				continue

@@ -319,16 +319,31 @@
 
     <div id="settings-card" class="card hidden">
       <div class="card-head">
-        <h2>Server &amp; Provider Forward Ports Settings</h2>
+        <h2>Server, Egress &amp; Provider Forward Ports Settings</h2>
       </div>
       <div class="form-row">
         <div>
           <label>Public Endpoint (IP/Domain:WireGuard UDP Port)</label>
-          <input id="set-endpoint" placeholder="172.241.7.165:26276" />
+          <input id="set-endpoint" placeholder="142.0.198.228:26276" />
         </div>
         <div>
           <label>Provider Forward Ports (optional, comma-separated or range)</label>
           <input id="set-fwd-ports" placeholder="26279, 26280, 26281" />
+        </div>
+        <div>
+          <label>Full-Tunnel Egress (0.0.0.0/0 -> Server Public IP)</label>
+          <select id="set-egress-enabled">
+            <option value="false">Disabled (Split-Tunnel LAN only)</option>
+            <option value="true">Enabled (Opt-in Full-Tunnel TCP/UDP/DNS)</option>
+          </select>
+        </div>
+        <div>
+          <label>Egress Bind IP (optional, empty = auto)</label>
+          <input id="set-egress-bind" placeholder="auto (recommended in NAT)" />
+        </div>
+        <div>
+          <label>Full-Tunnel Client DNS</label>
+          <input id="set-egress-dns" placeholder="1.1.1.1, 8.8.8.8" />
         </div>
         <div>
           <button class="btn" onclick="saveSettings()">Save Settings</button>
@@ -353,9 +368,9 @@
         <div class="bar"><span id="st-bar" style="width:0%"></span></div>
       </div>
       <div class="stat">
-        <div class="stat-label">Active Port Forwards</div>
+        <div class="stat-label">Active Port Forwards &amp; Egress</div>
         <div class="stat-val" id="st-fwds">0</div>
-        <div class="sub">Toggled live without restarting WireGuard</div>
+        <div class="sub" id="st-egress">Egress: disabled</div>
       </div>
     </div>
 
@@ -379,6 +394,13 @@
           <select id="c-ip"></select>
         </div>
         <div>
+          <label>Tunnel Mode</label>
+          <select id="c-mode">
+            <option value="split">Split-Tunnel (LAN only)</option>
+            <option value="full">Full-Tunnel (0.0.0.0/0 Egress)</option>
+          </select>
+        </div>
+        <div>
           <label>Keepalive (seconds)</label>
           <input id="c-keepalive" type="number" value="25" min="5" max="120" />
         </div>
@@ -395,6 +417,13 @@
         <div>
           <label>Number of Configs (<span id="b-max-hint">max 0</span>)</label>
           <input id="b-count" type="number" value="3" min="1" />
+        </div>
+        <div>
+          <label>Tunnel Mode</label>
+          <select id="b-mode">
+            <option value="split">Split-Tunnel (LAN only)</option>
+            <option value="full">Full-Tunnel (0.0.0.0/0 Egress)</option>
+          </select>
         </div>
         <div>
           <label>Keepalive (seconds)</label>
@@ -621,9 +650,16 @@
 
       const activeFwds = forwards.filter(f => f.active).length;
       document.getElementById('st-fwds').textContent = `${activeFwds} / ${forwards.length}`;
+      const eg = server.egress || {};
+      document.getElementById('st-egress').textContent = eg.enabled
+        ? `Egress ON (${server.egress_active_conns || 0} active sessions)`
+        : 'Egress OFF (split-tunnel only)';
 
       document.getElementById('set-endpoint').value = server.public_endpoint || '';
       document.getElementById('set-fwd-ports').value = (server.available_forward_ports || []).join(', ');
+      document.getElementById('set-egress-enabled').value = eg.enabled ? 'true' : 'false';
+      document.getElementById('set-egress-bind').value = eg.bind_ip || '';
+      document.getElementById('set-egress-dns').value = eg.dns || '1.1.1.1, 8.8.8.8';
 
       // Available IP select
       const ipSel = document.getElementById('c-ip');
@@ -649,14 +685,18 @@
                 ? `<span class="dot dot-on"></span>Online <div class="sub">${esc(c.handshake_ago)} • ${esc(c.endpoint || '-')}</div>`
                 : `<span class="dot dot-off"></span>Idle <div class="sub">handshake: ${esc(c.handshake_ago)}</div>`);
           const fwdTag = c.forward_count > 0 ? ` <span class="pill pill-muted">${c.forward_count} fwd</span>` : '';
+          const modeTag = c.full_tunnel
+            ? ` <span class="pill">0.0.0.0/0</span>`
+            : ` <span class="pill pill-muted">LAN</span>`;
           return `<tr>
-            <td><strong>${esc(c.name)}</strong>${fwdTag}<div class="sub mono">${esc(c.public_key.slice(0, 18))}…</div></td>
+            <td><strong>${esc(c.name)}</strong>${modeTag}${fwdTag}<div class="sub mono">${esc(c.public_key.slice(0, 18))}…</div></td>
             <td class="mono">${esc(c.ip)}</td>
             <td>${statusBadge}</td>
             <td class="mono sub">↓ ${fmtBytes(c.rx_bytes)}<br/>↑ ${fmtBytes(c.tx_bytes)}</td>
             <td>
               <div class="actions">
                 <button class="btn btn-sm" onclick="showConfig('${esc(c.id)}','${esc(c.name)}')">Config</button>
+                <button class="btn btn-ghost btn-sm" onclick="toggleClientMode('${esc(c.id)}')" title="Switch generated .conf between Split-Tunnel (LAN) and Full-Tunnel (0.0.0.0/0)">${c.full_tunnel ? 'Set Split' : 'Set Full'}</button>
                 <button class="btn btn-ghost btn-sm" onclick="prefillForward('${esc(c.id)}')">+ Forward</button>
                 <button class="btn ${c.enabled ? 'btn-warn' : 'btn-ok'} btn-sm" onclick="toggleClient('${esc(c.id)}')">${c.enabled ? 'Disable' : 'Enable'}</button>
                 <button class="btn btn-danger btn-sm" onclick="deleteClient('${esc(c.id)}','${esc(c.name)}')">Delete</button>
@@ -728,7 +768,10 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             public_endpoint: document.getElementById('set-endpoint').value.trim(),
-            available_forward_ports: document.getElementById('set-fwd-ports').value.trim()
+            available_forward_ports: document.getElementById('set-fwd-ports').value.trim(),
+            egress_enabled: document.getElementById('set-egress-enabled').value === 'true',
+            egress_bind_ip: document.getElementById('set-egress-bind').value.trim(),
+            egress_dns: document.getElementById('set-egress-dns').value.trim()
           })
         });
         toast('Settings saved');
@@ -747,6 +790,7 @@
             name: document.getElementById('c-name').value.trim() || 'client',
             ip: document.getElementById('c-ip').value,
             count: 1,
+            full_tunnel: document.getElementById('c-mode').value === 'full',
             keepalive: parseInt(document.getElementById('c-keepalive').value, 10) || 25
           })
         });
@@ -769,11 +813,22 @@
           body: JSON.stringify({
             name: document.getElementById('b-prefix').value.trim() || 'client',
             count,
+            full_tunnel: document.getElementById('b-mode').value === 'full',
             keepalive: parseInt(document.getElementById('b-keepalive').value, 10) || 25
           })
         });
         await loadOverview();
         toast(`Generated ${res.created.length} new client config(s)`);
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    async function toggleClientMode(id) {
+      try {
+        await api(`/api/clients/${encodeURIComponent(id)}/mode`, { method: 'POST' });
+        toast('Client tunnel mode updated (re-download .conf to apply on client)');
+        await loadOverview();
       } catch (e) {
         toast(e.message, true);
       }

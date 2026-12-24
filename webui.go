@@ -20,6 +20,7 @@ type ClientView struct {
 	PublicKey      string `json:"public_key"`
 	HasPrivateKey  bool   `json:"has_private_key"`
 	Enabled        bool   `json:"enabled"`
+	FullTunnel     bool   `json:"full_tunnel"`
 	Keepalive      int    `json:"keepalive"`
 	CreatedAt      string `json:"created_at"`
 	Endpoint       string `json:"endpoint"`
@@ -37,15 +38,17 @@ type ForwardView struct {
 }
 
 type ServerPublicView struct {
-	Tag                   string `json:"tag"`
-	Subnet                string `json:"subnet"`
-	ServerIP              string `json:"server_ip"`
-	ListenPort            int    `json:"listen_port"`
-	MTU                   int    `json:"mtu"`
-	PublicEndpoint        string `json:"public_endpoint"`
-	PublicHost            string `json:"public_host"`
-	PublicKey             string `json:"public_key"`
-	AvailableForwardPorts []int  `json:"available_forward_ports"`
+	Tag                   string       `json:"tag"`
+	Subnet                string       `json:"subnet"`
+	ServerIP              string       `json:"server_ip"`
+	ListenPort            int          `json:"listen_port"`
+	MTU                   int          `json:"mtu"`
+	PublicEndpoint        string       `json:"public_endpoint"`
+	PublicHost            string       `json:"public_host"`
+	PublicKey             string       `json:"public_key"`
+	AvailableForwardPorts []int        `json:"available_forward_ports"`
+	Egress                EgressConfig `json:"egress"`
+	EgressActiveConns     int64        `json:"egress_active_conns"`
 }
 
 type OverviewResponse struct {
@@ -157,6 +160,7 @@ func (a *HubApp) handleOverview(w http.ResponseWriter, r *http.Request) {
 			PublicKey:     c.PublicKey,
 			HasPrivateKey: c.PrivateKey != "",
 			Enabled:       c.Enabled,
+			FullTunnel:    c.FullTunnel,
 			Keepalive:     c.Keepalive,
 			CreatedAt:     c.CreatedAt,
 			Endpoint:      ls.Endpoint,
@@ -173,6 +177,11 @@ func (a *HubApp) handleOverview(w http.ResponseWriter, r *http.Request) {
 		availPorts = []int{}
 	}
 
+	var activeEgress int64
+	if a.tunDev != nil {
+		activeEgress = a.tunDev.EgressActiveConns()
+	}
+
 	writeJSON(w, http.StatusOK, OverviewResponse{
 		Server: ServerPublicView{
 			Tag:                   st.Server.Tag,
@@ -184,6 +193,8 @@ func (a *HubApp) handleOverview(w http.ResponseWriter, r *http.Request) {
 			PublicHost:            pubHost,
 			PublicKey:             st.Server.PublicKey,
 			AvailableForwardPorts: availPorts,
+			Egress:                st.Server.Egress,
+			EgressActiveConns:     activeEgress,
 		},
 		Subnet:   stats,
 		Clients:  clients,
@@ -197,25 +208,35 @@ func (a *HubApp) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		PublicEndpoint        string `json:"public_endpoint"`
-		AvailableForwardPorts string `json:"available_forward_ports"`
+		PublicEndpoint        string  `json:"public_endpoint"`
+		AvailableForwardPorts *string `json:"available_forward_ports"`
+		EgressEnabled         *bool   `json:"egress_enabled"`
+		EgressBindIP          *string `json:"egress_bind_ip"`
+		EgressDNS             *string `json:"egress_dns"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	portsArg := strings.TrimSpace(req.AvailableForwardPorts)
-	if portsArg == "" {
-		portsArg = "CLEAR"
+	portsArg := ""
+	if req.AvailableForwardPorts != nil {
+		portsArg = strings.TrimSpace(*req.AvailableForwardPorts)
+		if portsArg == "" {
+			portsArg = "CLEAR"
+		}
 	}
-	srv, err := a.store.UpdateSettings(req.PublicEndpoint, portsArg)
+	srv, err := a.store.UpdateSettings(req.PublicEndpoint, portsArg, req.EgressEnabled, req.EgressBindIP, req.EgressDNS)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if a.tunDev != nil {
+		a.tunDev.ConfigureEgress(srv.Egress)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"public_endpoint":         srv.PublicEndpoint,
 		"available_forward_ports": srv.AvailableForwardPorts,
+		"egress":                  srv.Egress,
 	})
 }
 
@@ -225,16 +246,17 @@ func (a *HubApp) handleClientsCollection(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		Name      string `json:"name"`
-		IP        string `json:"ip"`
-		Count     int    `json:"count"`
-		Keepalive int    `json:"keepalive"`
+		Name       string `json:"name"`
+		IP         string `json:"ip"`
+		Count      int    `json:"count"`
+		Keepalive  int    `json:"keepalive"`
+		FullTunnel bool   `json:"full_tunnel"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	created, err := a.store.CreateClients(req.Name, req.IP, req.Count, req.Keepalive)
+	created, err := a.store.CreateClients(req.Name, req.IP, req.Count, req.Keepalive, req.FullTunnel)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
@@ -253,6 +275,7 @@ func (a *HubApp) handleClientsCollection(w http.ResponseWriter, r *http.Request)
 			PublicKey:     c.PublicKey,
 			HasPrivateKey: c.PrivateKey != "",
 			Enabled:       c.Enabled,
+			FullTunnel:    c.FullTunnel,
 			Keepalive:     c.Keepalive,
 			CreatedAt:     c.CreatedAt,
 			HandshakeAgo:  "never",
@@ -307,6 +330,20 @@ func (a *HubApp) handleClientItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"id": cli.ID, "enabled": cli.Enabled})
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "mode" {
+		if r.Method != http.MethodPost {
+			writeAPIError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		cli, err := a.store.ToggleClientMode(id)
+		if err != nil {
+			writeAPIError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": cli.ID, "full_tunnel": cli.FullTunnel})
 		return
 	}
 

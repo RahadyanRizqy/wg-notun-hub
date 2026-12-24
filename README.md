@@ -16,7 +16,11 @@ A single static Go binary (`CGO_ENABLED=0`) that runs a **WireGuard Layer-3 LAN 
 3. **True Layer-3 Client-to-Client Connectivity (`ping`, TCP, UDP)**:
    - Custom in-memory `hairpinTUN` (`golang.zx2c4.com/wireguard` + `gVisor`) routes peer-to-peer packets directly at Layer 3 (decrementing TTL and recomputing IPv4 checksums without SNAT).
    - `ping` (ICMP), `traceroute`, TCP, and UDP work natively between all VPN clients as well as to the server IP (`172.31.255.1`).
-4. **One-Command Setup, Migration & Clean Uninstall (`setup.sh`)**:
+4. **Opt-In Userspace Full-Tunnel / Egress (`0.0.0.0/0` -> Server Public IP)**:
+   - Disabled by default (`egress.enabled = false`) so existing split-tunnel clients behave identically to Tailscale LAN mode.
+   - Can be enabled via `--egress` / `-egress` / `config.json` or live in WebUI **Settings** to forward TCP, UDP, and UDP DNS (`:53`) through userspace gVisor sockets (with concurrency cap, idle timeout, loopback/link-local/multicast blocking, and automatic fallback when `bind_ip` is NATted by the host).
+   - Per-client **Split-Tunnel (`LAN`) / Full-Tunnel (`0.0.0.0/0` + `DNS`)** config mode toggle in WebUI.
+5. **One-Command Setup, Migration & Clean Uninstall (`setup.sh`)**:
    - Automatically imports existing `/opt/vpn/config.json` and `client-*.conf` keys into `/opt/vpn/state.json` when upgrading from an earlier setup.
    - Includes a clean `--uninstall` option (plus `--keep-data` to preserve configs/keys).
 
@@ -63,6 +67,9 @@ Copy `setup.sh` and `wg-hub-linux-amd64` to the server and run `./setup.sh ...` 
 | `--web-pass <PASS>` | Auto-generated | WebUI HTTP Basic Auth password (saved in `/opt/vpn/wg-hub.env`). |
 | `--public-ip <IP>` | Auto-detected | Public IP/hostname used in generated client `.conf` files. |
 | `--fwd-ports <PORTS>` | *(empty)* | Optional preset provider ports shown as quick-pick chips in WebUI (e.g. `26279,26281` or `26279-26285`). |
+| `--egress` | `false` | Enable opt-in userspace full-tunnel egress (`0.0.0.0/0` TCP/UDP/DNS via server outbound IP). |
+| `--egress-bind-ip <IP>` | *(auto)* | Optional IPv4 address for outbound egress sockets (auto-falls back in NAT containers). |
+| `--egress-dns <DNS>` | `1.1.1.1, 8.8.8.8` | DNS servers added to full-tunnel client `.conf` files. |
 | `--work-dir <DIR>` | `/opt/vpn` | Directory for state, configs, logs, and helper scripts. |
 | `--binary <PATH>` | *(auto)* | Install from a specific prebuilt binary path. |
 | `--skip-build` | `false` | Reuse existing `/usr/local/bin/wg-hub`. |
@@ -111,5 +118,13 @@ go test -v -count=1 ./...
 The end-to-end test suite verifies:
 - HTTP Basic Auth (`401` without credentials, `200` with credentials)
 - Subnet IPAM capacity, single & batch client creation, subnet exhaustion rejection, and IP release on client deletion
-- Client ↔ Server ICMP `ping` and bidirectional Client ↔ Client ICMP `ping`
+- Client ↔ Server ICMP `ping` and local `172.31.255.1` → `127.0.0.1` TCP forwarding
+- Bidirectional Client ↔ Client ICMP `ping` and TCP (preserving real source IP without SNAT)
 - Dynamic per-client TCP port forwarding (`enable` reaches `172.31.255.3:8291` without VPN; `disable` immediately refuses new connections)
+- Opt-in userspace egress (`0.0.0.0/0` blocked by default; TCP & UDP/DNS work when enabled while peer-to-peer hairpin `ping` continues working)
+
+## Sandbox Egress Limitations & Notes
+
+- **ICMP to the internet (`ping 1.1.1.1`):** Unprivileged containers (`CapEff: 0`) cannot open raw ICMP sockets to the internet; external ICMP is dropped intentionally while TCP, UDP, DNS (`:53`), and LAN `ping` (`172.31.255.0/24`) work normally.
+- **NAT & Concurrency Limits:** Outbound egress sessions are capped (`-egress-max-conns`, default `512`) with idle timeouts (`15s` for DNS, `60s` for general TCP/UDP) to protect container memory and provider conntrack/NAT port limits.
+- **Acceptable Use:** Always respect your VPS/sandbox provider's ToS and abuse policies when enabling full-tunnel egress; keep WebUI authentication strong and avoid exposing unauthenticated proxies.

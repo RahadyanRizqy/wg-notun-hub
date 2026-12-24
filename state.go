@@ -27,16 +27,25 @@ type HubState struct {
 	Forwards []ForwardRule `json:"forwards"`
 }
 
+type EgressConfig struct {
+	Enabled        bool   `json:"enabled"`
+	BindIP         string `json:"bind_ip,omitempty"`
+	MaxConns       int    `json:"max_conns,omitempty"`
+	IdleTimeoutSec int    `json:"idle_timeout_sec,omitempty"`
+	DNS            string `json:"dns,omitempty"`
+}
+
 type ServerState struct {
-	Tag                   string `json:"tag"`
-	Subnet                string `json:"subnet"`
-	ServerIP              string `json:"server_ip"`
-	ListenPort            int    `json:"listen_port"`
-	MTU                   int    `json:"mtu"`
-	PublicEndpoint        string `json:"public_endpoint"`
-	PrivateKey            string `json:"private_key"`
-	PublicKey             string `json:"public_key"`
-	AvailableForwardPorts []int  `json:"available_forward_ports,omitempty"`
+	Tag                   string       `json:"tag"`
+	Subnet                string       `json:"subnet"`
+	ServerIP              string       `json:"server_ip"`
+	ListenPort            int          `json:"listen_port"`
+	MTU                   int          `json:"mtu"`
+	PublicEndpoint        string       `json:"public_endpoint"`
+	PrivateKey            string       `json:"private_key"`
+	PublicKey             string       `json:"public_key"`
+	AvailableForwardPorts []int        `json:"available_forward_ports,omitempty"`
+	Egress                EgressConfig `json:"egress"`
 }
 
 type ClientState struct {
@@ -47,6 +56,7 @@ type ClientState struct {
 	PublicKey    string `json:"public_key"`
 	PreSharedKey string `json:"pre_shared_key,omitempty"`
 	Enabled      bool   `json:"enabled"`
+	FullTunnel   bool   `json:"full_tunnel,omitempty"`
 	Keepalive    int    `json:"keepalive"`
 	CreatedAt    string `json:"created_at"`
 }
@@ -77,6 +87,7 @@ type SubnetStats struct {
 // Legacy sing-box compatible config.json structures for import/sync.
 type RootConfig struct {
 	Endpoints []EndpointConfig `json:"endpoints"`
+	Egress    *EgressConfig    `json:"egress,omitempty"`
 }
 
 type EndpointConfig struct {
@@ -116,6 +127,11 @@ type InitOptions struct {
 	MTU                   int
 	PublicIP              string
 	AvailableForwardPorts []int
+	EgressSet             bool
+	EgressEnabled         bool
+	EgressBindIP          string
+	EgressMaxConns        int
+	EgressDNS             string
 }
 
 func generateWGKeypair() (privB64, pubB64 string, err error) {
@@ -226,7 +242,7 @@ func loadOrInitState(opts InitOptions) (*StateStore, error) {
 			if err := store.normalizeAndValidate(); err != nil {
 				return nil, err
 			}
-			// Allow updating public endpoint or preset forward ports on explicit re-init flags if unset.
+			// Allow updating public endpoint, forward ports, or explicit egress CLI flags on re-init.
 			changed := false
 			if opts.PublicIP != "" && store.state.Server.PublicEndpoint == "" {
 				store.state.Server.PublicEndpoint = fmt.Sprintf("%s:%d", opts.PublicIP, store.state.Server.ListenPort)
@@ -234,6 +250,22 @@ func loadOrInitState(opts InitOptions) (*StateStore, error) {
 			}
 			if len(opts.AvailableForwardPorts) > 0 && len(store.state.Server.AvailableForwardPorts) == 0 {
 				store.state.Server.AvailableForwardPorts = opts.AvailableForwardPorts
+				changed = true
+			}
+			if opts.EgressSet && store.state.Server.Egress.Enabled != opts.EgressEnabled {
+				store.state.Server.Egress.Enabled = opts.EgressEnabled
+				changed = true
+			}
+			if opts.EgressBindIP != "" && store.state.Server.Egress.BindIP != opts.EgressBindIP {
+				store.state.Server.Egress.BindIP = opts.EgressBindIP
+				changed = true
+			}
+			if opts.EgressMaxConns > 0 && store.state.Server.Egress.MaxConns != opts.EgressMaxConns {
+				store.state.Server.Egress.MaxConns = opts.EgressMaxConns
+				changed = true
+			}
+			if opts.EgressDNS != "" && store.state.Server.Egress.DNS != opts.EgressDNS {
+				store.state.Server.Egress.DNS = opts.EgressDNS
 				changed = true
 			}
 			if changed {
@@ -307,6 +339,20 @@ func loadOrInitState(opts InitOptions) (*StateStore, error) {
 		publicEndpoint = fmt.Sprintf("%s:%d", opts.PublicIP, listenPort)
 	}
 
+	egressCfg := EgressConfig{
+		Enabled:        opts.EgressEnabled,
+		BindIP:         strings.TrimSpace(opts.EgressBindIP),
+		MaxConns:       opts.EgressMaxConns,
+		IdleTimeoutSec: 60,
+		DNS:            strings.TrimSpace(opts.EgressDNS),
+	}
+	if egressCfg.MaxConns <= 0 {
+		egressCfg.MaxConns = 512
+	}
+	if egressCfg.DNS == "" {
+		egressCfg.DNS = "1.1.1.1, 8.8.8.8"
+	}
+
 	store.state = HubState{
 		Server: ServerState{
 			Tag:                   tag,
@@ -318,6 +364,7 @@ func loadOrInitState(opts InitOptions) (*StateStore, error) {
 			PrivateKey:            priv,
 			PublicKey:             pub,
 			AvailableForwardPorts: opts.AvailableForwardPorts,
+			Egress:                egressCfg,
 		},
 		Clients:  []ClientState{},
 		Forwards: []ForwardRule{},
@@ -448,6 +495,31 @@ func (s *StateStore) importLegacyConfig(raw []byte, opts InitOptions) error {
 		})
 	}
 
+	egressCfg := EgressConfig{
+		Enabled:        opts.EgressEnabled,
+		BindIP:         strings.TrimSpace(opts.EgressBindIP),
+		MaxConns:       opts.EgressMaxConns,
+		IdleTimeoutSec: 60,
+		DNS:            strings.TrimSpace(opts.EgressDNS),
+	}
+	if root.Egress != nil {
+		if !opts.EgressSet {
+			egressCfg.Enabled = root.Egress.Enabled
+		}
+		if egressCfg.BindIP == "" {
+			egressCfg.BindIP = strings.TrimSpace(root.Egress.BindIP)
+		}
+		if egressCfg.MaxConns <= 0 && root.Egress.MaxConns > 0 {
+			egressCfg.MaxConns = root.Egress.MaxConns
+		}
+		if root.Egress.IdleTimeoutSec > 0 {
+			egressCfg.IdleTimeoutSec = root.Egress.IdleTimeoutSec
+		}
+		if egressCfg.DNS == "" {
+			egressCfg.DNS = strings.TrimSpace(root.Egress.DNS)
+		}
+	}
+
 	s.state = HubState{
 		Server: ServerState{
 			Tag:                   tag,
@@ -459,6 +531,7 @@ func (s *StateStore) importLegacyConfig(raw []byte, opts InitOptions) error {
 			PrivateKey:            strings.TrimSpace(ep.PrivateKey),
 			PublicKey:             pubKey,
 			AvailableForwardPorts: opts.AvailableForwardPorts,
+			Egress:                egressCfg,
 		},
 		Clients:  clients,
 		Forwards: []ForwardRule{},
@@ -494,6 +567,15 @@ func (s *StateStore) normalizeAndValidate() error {
 		return fmt.Errorf("invalid server private_key: %w", err)
 	}
 	srv.PublicKey = pub
+	if srv.Egress.MaxConns <= 0 {
+		srv.Egress.MaxConns = 512
+	}
+	if srv.Egress.IdleTimeoutSec <= 0 {
+		srv.Egress.IdleTimeoutSec = 60
+	}
+	if strings.TrimSpace(srv.Egress.DNS) == "" {
+		srv.Egress.DNS = "1.1.1.1, 8.8.8.8"
+	}
 	if s.state.Clients == nil {
 		s.state.Clients = []ClientState{}
 	}
@@ -545,6 +627,7 @@ func (s *StateStore) saveLocked() error {
 				AllowedIPs:   []string{c.IP + "/32"},
 			})
 		}
+		egCopy := s.state.Server.Egress
 		rc := RootConfig{
 			Endpoints: []EndpointConfig{
 				{
@@ -558,6 +641,7 @@ func (s *StateStore) saveLocked() error {
 					Peers:      peers,
 				},
 			},
+			Egress: &egCopy,
 		}
 		raw, err := json.MarshalIndent(rc, "", "  ")
 		if err != nil {
@@ -606,6 +690,7 @@ func parsedConfigFromState(st *HubState) (*ParsedConfig, error) {
 		PrivateHex: hex.EncodeToString(privBytes),
 		ListenPort: st.Server.ListenPort,
 		MTU:        st.Server.MTU,
+		Egress:     st.Server.Egress,
 	}
 	for _, c := range st.Clients {
 		if !c.Enabled {
@@ -695,7 +780,7 @@ func sanitizeClientName(name string) string {
 	return name
 }
 
-func (s *StateStore) CreateClients(name string, requestedIP string, count int, keepalive int) ([]ClientState, error) {
+func (s *StateStore) CreateClients(name string, requestedIP string, count int, keepalive int, fullTunnel bool) ([]ClientState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -793,6 +878,7 @@ func (s *StateStore) CreateClients(name string, requestedIP string, count int, k
 			PrivateKey: priv,
 			PublicKey:  pub,
 			Enabled:    true,
+			FullTunnel: fullTunnel,
 			Keepalive:  keepalive,
 			CreatedAt:  now,
 		}
@@ -876,6 +962,22 @@ func (s *StateStore) GetClient(id string) (*ClientState, error) {
 	return nil, fmt.Errorf("client %q not found", id)
 }
 
+func (s *StateStore) ToggleClientMode(id string) (*ClientState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Clients {
+		if s.state.Clients[i].ID == id {
+			s.state.Clients[i].FullTunnel = !s.state.Clients[i].FullTunnel
+			cli := s.state.Clients[i]
+			if err := s.saveLocked(); err != nil {
+				return nil, err
+			}
+			return &cli, nil
+		}
+	}
+	return nil, fmt.Errorf("client %q not found", id)
+}
+
 func (s *StateStore) RenderClientConf(id string) (filename, content string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -903,10 +1005,17 @@ func (s *StateStore) RenderClientConf(id string) (filename, content string, err 
 	if keepalive <= 0 {
 		keepalive = 25
 	}
+	allowedIPs := s.state.Server.Subnet
+	if cli.FullTunnel {
+		allowedIPs = "0.0.0.0/0"
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Interface]\n")
 	fmt.Fprintf(&b, "PrivateKey = %s\n", priv)
 	fmt.Fprintf(&b, "Address = %s/%d\n", cli.IP, pfx.Bits())
+	if cli.FullTunnel && strings.TrimSpace(s.state.Server.Egress.DNS) != "" {
+		fmt.Fprintf(&b, "DNS = %s\n", strings.TrimSpace(s.state.Server.Egress.DNS))
+	}
 	if s.state.Server.MTU > 0 && s.state.Server.MTU != defaultMTU {
 		fmt.Fprintf(&b, "MTU = %d\n", s.state.Server.MTU)
 	}
@@ -916,7 +1025,7 @@ func (s *StateStore) RenderClientConf(id string) (filename, content string, err 
 		fmt.Fprintf(&b, "PresharedKey = %s\n", cli.PreSharedKey)
 	}
 	fmt.Fprintf(&b, "Endpoint = %s\n", ep)
-	fmt.Fprintf(&b, "AllowedIPs = %s\n", s.state.Server.Subnet)
+	fmt.Fprintf(&b, "AllowedIPs = %s\n", allowedIPs)
 	fmt.Fprintf(&b, "PersistentKeepalive = %d\n", keepalive)
 
 	fn := sanitizeClientName(cli.Name)
@@ -926,7 +1035,7 @@ func (s *StateStore) RenderClientConf(id string) (filename, content string, err 
 	return fn + ".conf", b.String(), nil
 }
 
-func (s *StateStore) UpdateSettings(publicEndpoint string, fwdPortsRaw string) (ServerState, error) {
+func (s *StateStore) UpdateSettings(publicEndpoint string, fwdPortsRaw string, egressEnabled *bool, egressBindIP *string, egressDNS *string) (ServerState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if strings.TrimSpace(publicEndpoint) != "" {
@@ -942,6 +1051,25 @@ func (s *StateStore) UpdateSettings(publicEndpoint string, fwdPortsRaw string) (
 		} else {
 			s.state.Server.AvailableForwardPorts = parsePortList(fwdPortsRaw)
 		}
+	}
+	if egressEnabled != nil {
+		s.state.Server.Egress.Enabled = *egressEnabled
+	}
+	if egressBindIP != nil {
+		bIP := strings.TrimSpace(*egressBindIP)
+		if bIP != "" {
+			if _, err := netip.ParseAddr(bIP); err != nil {
+				return ServerState{}, fmt.Errorf("invalid egress bind_ip %q: %w", bIP, err)
+			}
+		}
+		s.state.Server.Egress.BindIP = bIP
+	}
+	if egressDNS != nil {
+		dns := strings.TrimSpace(*egressDNS)
+		if dns == "" {
+			dns = "1.1.1.1, 8.8.8.8"
+		}
+		s.state.Server.Egress.DNS = dns
 	}
 	if err := s.saveLocked(); err != nil {
 		return ServerState{}, err
